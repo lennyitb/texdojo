@@ -354,6 +354,16 @@ fn spawn_run(
         drop(permit);
         match result {
             Ok(outcome) => {
+                if outcome.oom_killed {
+                    let _ = tx.send(Event::Log {
+                        stream: Stream::Stderr,
+                        text: format!(
+                            "texdojo: the compile ran out of memory ({} MB limit); \
+                             raise TEXDOJO_MEMORY_MB on the server\n",
+                            state.cfg.limits.memory_bytes / (1024 * 1024)
+                        ),
+                    });
+                }
                 if record {
                     if let Err(e) = db::record_compile(&state.db, &env_id, outcome.exit_code).await
                     {
@@ -394,7 +404,9 @@ async fn compile(
     db::update_settings(&state.db, &id, env.engine, &env.main).await?;
     require_image(&state).await?;
     let busy = state.try_busy(&id).ok_or_else(AppError::busy)?;
-    let cmd = compile_command(env.engine, &env.main);
+    // After a failed or killed compile, make latexmk run again even if no source changed.
+    let force = env.last_exit_code != Some(0);
+    let cmd = compile_command(env.engine, &env.main, force);
     Ok(spawn_run(state, id, cmd, busy, true))
 }
 

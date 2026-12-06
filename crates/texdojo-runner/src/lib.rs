@@ -77,7 +77,12 @@ if [ -n "$s" ] && [ -d "$s/luatex-cache" ]; then cp -R "$s/luatex-cache" "$v/" 2
 exec "$@""#;
 
 /// The latexmk command line for a compile.
-pub fn compile_command(engine: Engine, main_file: &str) -> Vec<String> {
+///
+/// `force` adds `-g`, so latexmk runs even when no source changed. Use it after
+/// a compile that did not succeed: when the engine was killed (out of memory,
+/// time limit) latexmk records the run as failed, and would otherwise refuse to
+/// rerun until a source file changes.
+pub fn compile_command(engine: Engine, main_file: &str, force: bool) -> Vec<String> {
     [
         "latexmk",
         engine.latexmk_flag(),
@@ -91,6 +96,7 @@ pub fn compile_command(engine: Engine, main_file: &str) -> Vec<String> {
     ]
     .iter()
     .map(|s| s.to_string())
+    .chain(force.then(|| "-g".to_string()))
     .chain(std::iter::once(main_file.to_string()))
     .collect()
 }
@@ -101,6 +107,8 @@ pub struct CompileOutcome {
     /// latexmk's exit code; `None` when the container was killed at the time limit.
     pub exit_code: Option<i64>,
     pub timed_out: bool,
+    /// The container hit its memory limit and the kernel killed a process in it.
+    pub oom_killed: bool,
     pub elapsed: Duration,
 }
 
@@ -220,7 +228,16 @@ pub async fn run(
         .context("creating container")?;
     let id = created.id;
 
-    let result = run_and_wait(docker, &id, spec.limits.timeout, &mut on_log).await;
+    let mut result = run_and_wait(docker, &id, spec.limits.timeout, &mut on_log).await;
+    if let Ok(outcome) = result.as_mut() {
+        outcome.oom_killed = docker
+            .inspect_container(&id, None)
+            .await
+            .ok()
+            .and_then(|c| c.state)
+            .and_then(|st| st.oom_killed)
+            .unwrap_or(false);
+    }
 
     let remove = RemoveContainerOptionsBuilder::new()
         .force(true)
@@ -276,6 +293,7 @@ async fn run_and_wait(
         Ok(code) => Ok(CompileOutcome {
             exit_code: Some(code?),
             timed_out: false,
+            oom_killed: false,
             elapsed: started.elapsed(),
         }),
         Err(_) => {
@@ -284,6 +302,7 @@ async fn run_and_wait(
             Ok(CompileOutcome {
                 exit_code: None,
                 timed_out: true,
+                oom_killed: false,
                 elapsed: started.elapsed(),
             })
         }
@@ -381,7 +400,7 @@ mod tests {
     fn spec() -> RunSpec {
         RunSpec {
             host_workspace: "/srv/texdojo/envs/abc".into(),
-            cmd: compile_command(Engine::Lualatex, "main.tex"),
+            cmd: compile_command(Engine::Lualatex, "main.tex", false),
             image: "texlive/texlive:latest".into(),
             user: "1000:1000".into(),
             limits: Limits::default(),
@@ -413,11 +432,19 @@ mod tests {
 
     #[test]
     fn command_has_no_shell_escape() {
-        let cmd = compile_command(Engine::Lualatex, "main.tex");
+        let cmd = compile_command(Engine::Lualatex, "main.tex", false);
         assert_eq!(cmd.first().map(String::as_str), Some("latexmk"));
         assert!(cmd.contains(&"-lualatex".to_string()));
         assert!(cmd.contains(&"-norc".to_string()));
         assert!(!cmd.iter().any(|a| a.contains("shell-escape")));
+        assert_eq!(cmd.last().map(String::as_str), Some("main.tex"));
+        assert!(!cmd.contains(&"-g".to_string()));
+    }
+
+    #[test]
+    fn forced_compile_reruns_latexmk() {
+        let cmd = compile_command(Engine::Lualatex, "main.tex", true);
+        assert!(cmd.contains(&"-g".to_string()));
         assert_eq!(cmd.last().map(String::as_str), Some("main.tex"));
     }
 

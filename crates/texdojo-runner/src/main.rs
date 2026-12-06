@@ -94,7 +94,7 @@ async fn run() -> Result<ExitCode> {
     let spec = RunSpec {
         user: args.user.clone().unwrap_or_else(|| workspace_user(&dir)),
         host_workspace: dir.to_string_lossy().into_owned(),
-        cmd: compile_command(args.engine.into(), &args.main),
+        cmd: compile_command(args.engine.into(), &args.main, false),
         image: args.image,
         limits: Limits {
             memory_bytes: args.memory_mb * 1024 * 1024,

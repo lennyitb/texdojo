@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use texdojo_api::{is_build_artifact, sha256_file, wire_path};
+use texdojo_api::{git_blob_id_file, is_build_artifact, safe_rel_path, wire_path};
 
 /// Folder (under the project root) where the CLI keeps its state.
 pub const STATE_DIR: &str = ".texdojo";
@@ -17,9 +17,16 @@ const MAX_FILE: u64 = 100 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
-    /// Server the environment lives on.
+    /// Server the document lives on.
     pub server: String,
-    pub env_id: String,
+    /// Document id (`env_id` in folders linked before documents existed).
+    #[serde(alias = "env_id")]
+    pub doc_id: String,
+    #[serde(default)]
+    pub slug: String,
+    /// The commit this folder's files started from; syncs are refused if the server moved on.
+    #[serde(default)]
+    pub base: Option<String>,
 }
 
 pub fn load_state(root: &Path) -> Option<State> {
@@ -37,11 +44,7 @@ pub fn save_state(root: &Path, state: &State) -> Result<()> {
     )
 }
 
-pub fn clear_state(root: &Path) {
-    let _ = std::fs::remove_file(root.join(STATE_DIR).join("env.json"));
-}
-
-/// Source files under `root` with their SHA-256: skips dotfiles, anything
+/// Source files under `root` with their git blob ids: skips dotfiles, anything
 /// .gitignore'd or .texdojoignore'd, build output and very large files.
 pub fn scan(root: &Path, main_stem: &str) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
@@ -71,22 +74,70 @@ pub fn scan(root: &Path, main_stem: &str) -> Result<BTreeMap<String, String>> {
             );
             continue;
         }
-        files.insert(rel, sha256_file(entry.path())?);
+        files.insert(rel, git_blob_id_file(entry.path())?);
     }
     Ok(files)
 }
 
 /// A gzipped tarball of `paths` (relative to `root`).
-pub fn tarball(root: &Path, paths: &[String]) -> Result<Vec<u8>> {
+pub fn tarball(root: &Path, paths: &[String], header: &texdojo_api::SyncHeader) -> Result<Vec<u8>> {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut b = tar::Builder::new(gz);
     b.follow_symlinks(false);
+    let json = serde_json::to_vec(header)?;
+    let mut h = tar::Header::new_gnu();
+    h.set_size(json.len() as u64);
+    h.set_mode(0o644);
+    h.set_entry_type(tar::EntryType::Regular);
+    b.append_data(&mut h, texdojo_api::SYNC_HEADER, &json[..])?;
     for p in paths {
         let mut f = std::fs::File::open(root.join(p)).with_context(|| format!("reading {p}"))?;
         b.append_file(p, &mut f)
             .with_context(|| format!("packing {p}"))?;
     }
     Ok(b.into_inner()?.finish()?)
+}
+
+/// Writes the files of a gzipped tarball under `root` (all of them, or only `only`).
+/// Returns the paths written.
+pub fn extract(
+    root: &Path,
+    tgz: &[u8],
+    only: Option<&std::collections::HashSet<String>>,
+) -> Result<Vec<String>> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(tgz));
+    let mut written = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let Some(rel) = safe_rel_path(&path) else {
+            continue;
+        };
+        let rel_s = wire_path(&rel);
+        if only.is_some_and(|o| !o.contains(&rel_s)) {
+            continue;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        write_file(root, &rel_s, &data)?;
+        written.push(rel_s);
+    }
+    Ok(written)
+}
+
+/// Writes `rel` under `root`, creating folders.
+pub fn write_file(root: &Path, rel: &str, data: &[u8]) -> Result<()> {
+    let Some(rel) = safe_rel_path(rel) else {
+        anyhow::bail!("invalid path {rel:?}");
+    };
+    let dest = root.join(rel);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_atomic(&dest, data)
 }
 
 /// Writes via a temp file and rename, so a PDF viewer never sees half a file.

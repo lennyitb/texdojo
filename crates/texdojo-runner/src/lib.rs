@@ -20,8 +20,10 @@ use bollard::query_parameters::{
 use bollard::Docker;
 use futures_util::StreamExt;
 
-/// Where the workspace is mounted inside the compile container.
+/// Where the document's files are mounted inside a container.
 pub const WORKDIR: &str = "/work";
+/// Where a compile writes its PDF, log and aux files.
+pub const BUILDDIR: &str = "/build";
 
 pub use texdojo_api::Engine;
 
@@ -52,18 +54,86 @@ impl Default for Limits {
     }
 }
 
-/// One throwaway container run against a workspace.
+/// A bind mount into a container.
+#[derive(Debug, Clone)]
+pub struct Mount {
+    /// Path as the Docker daemon sees it.
+    pub host: String,
+    /// Path inside the container.
+    pub target: String,
+    pub read_only: bool,
+}
+
+impl Mount {
+    pub fn ro(host: impl Into<String>, target: impl Into<String>) -> Mount {
+        Mount {
+            host: host.into(),
+            target: target.into(),
+            read_only: true,
+        }
+    }
+    pub fn rw(host: impl Into<String>, target: impl Into<String>) -> Mount {
+        Mount {
+            host: host.into(),
+            target: target.into(),
+            read_only: false,
+        }
+    }
+}
+
+/// Container label values: what a container is for.
+pub const LABEL_RUN: &str = "run";
+pub const LABEL_SESSION: &str = "session";
+pub const LABEL_BACKUP: &str = "backup";
+
+/// One hardened container.
 #[derive(Debug, Clone)]
 pub struct RunSpec {
-    /// Workspace path as the Docker daemon sees it; mounted read-write at [`WORKDIR`].
-    pub host_workspace: String,
-    /// Program and arguments, run in [`WORKDIR`].
+    pub mounts: Vec<Mount>,
+    /// Working folder inside the container.
+    pub workdir: String,
+    /// Program and arguments.
     pub cmd: Vec<String>,
     /// TeX image, e.g. `texlive/texlive:latest`.
     pub image: String,
     /// User the run happens as, `uid:gid`. Never root.
     pub user: String,
     pub limits: Limits,
+    /// Give the container the default bridge network. Off for anything that runs document code.
+    pub network: bool,
+    /// Extra `KEY=value` environment entries.
+    pub env: Vec<String>,
+    /// Run the TeX prelude (font cache copy) before `cmd`.
+    pub tex_prelude: bool,
+    /// Value of the `texdojo` label.
+    pub label: String,
+    /// Extra labels.
+    pub labels: Vec<(String, String)>,
+}
+
+impl RunSpec {
+    /// A compile-style run: offline, with the TeX prelude.
+    pub fn tex(
+        image: &str,
+        user: &str,
+        limits: Limits,
+        mounts: Vec<Mount>,
+        cmd: Vec<String>,
+    ) -> RunSpec {
+        RunSpec {
+            mounts,
+            workdir: WORKDIR.into(),
+            cmd,
+            image: image.into(),
+            user: user.into(),
+            limits,
+            network: false,
+            env: Vec::new(),
+            tex_prelude: true,
+            label: LABEL_RUN.into(),
+            labels: Vec::new(),
+        }
+    }
 }
 
 /// Runs before every command in the container. luaotfload only reads its font
@@ -82,7 +152,12 @@ exec "$@""#;
 /// a compile that did not succeed: when the engine was killed (out of memory,
 /// time limit) latexmk records the run as failed, and would otherwise refuse to
 /// rerun until a source file changes.
-pub fn compile_command(engine: Engine, main_file: &str, force: bool) -> Vec<String> {
+pub fn compile_command(
+    engine: Engine,
+    main_file: &str,
+    force: bool,
+    shell_escape: bool,
+) -> Vec<String> {
     [
         "latexmk",
         engine.latexmk_flag(),
@@ -96,7 +171,9 @@ pub fn compile_command(engine: Engine, main_file: &str, force: bool) -> Vec<Stri
     ]
     .iter()
     .map(|s| s.to_string())
+    .chain(std::iter::once(format!("-outdir={BUILDDIR}")))
     .chain(force.then(|| "-g".to_string()))
+    .chain(shell_escape.then(|| "-shell-escape".to_string()))
     .chain(std::iter::once(main_file.to_string()))
     .collect()
 }
@@ -121,8 +198,10 @@ impl CompileOutcome {
 impl RunSpec {
     /// The container definition, with all hardening applied.
     pub fn container_config(&self) -> Result<ContainerCreateBody> {
-        if self.host_workspace.is_empty() || self.host_workspace.contains(':') {
-            bail!("invalid workspace path {:?}", self.host_workspace);
+        for m in &self.mounts {
+            if m.host.is_empty() || m.host.contains(':') || m.target.contains(':') {
+                bail!("invalid mount {:?}", m.host);
+            }
         }
         let uid = self.user.split(':').next().unwrap_or("");
         if uid.is_empty() || uid == "0" || uid == "root" {
@@ -138,8 +217,20 @@ impl RunSpec {
         )]);
 
         let host_config = HostConfig {
-            binds: Some(vec![format!("{}:{WORKDIR}:rw", self.host_workspace)]),
-            network_mode: Some("none".into()),
+            binds: Some(
+                self.mounts
+                    .iter()
+                    .map(|m| {
+                        format!(
+                            "{}:{}:{}",
+                            m.host,
+                            m.target,
+                            if m.read_only { "ro" } else { "rw" }
+                        )
+                    })
+                    .collect(),
+            ),
+            network_mode: Some(if self.network { "bridge" } else { "none" }.into()),
             readonly_rootfs: Some(true),
             cap_drop: Some(vec!["ALL".into()]),
             security_opt: Some(vec!["no-new-privileges:true".into()]),
@@ -152,28 +243,36 @@ impl RunSpec {
             ..Default::default()
         };
 
+        let cmd: Vec<String> = if self.tex_prelude {
+            ["sh", "-c", PRELUDE, "texdojo"]
+                .iter()
+                .map(|s| s.to_string())
+                .chain(self.cmd.iter().cloned())
+                .collect()
+        } else {
+            self.cmd.clone()
+        };
+        let mut env: Vec<String> = vec![
+            // The root filesystem is read-only, so per-run caches go to the tmpfs.
+            // Caches baked into the image (TEXMFSYSVAR) are still read from there.
+            "HOME=/tmp".into(),
+            "TEXMFVAR=/tmp/texmf-var".into(),
+            "TEXMFCONFIG=/tmp/texmf-config".into(),
+            "SOURCE_DATE_EPOCH=0".into(),
+            "max_print_line=10000".into(),
+        ];
+        env.extend(self.env.iter().cloned());
+        let mut labels = HashMap::from([("texdojo".to_string(), self.label.clone())]);
+        labels.extend(self.labels.iter().cloned());
+
         Ok(ContainerCreateBody {
             image: Some(self.image.clone()),
-            cmd: Some(
-                ["sh", "-c", PRELUDE, "texdojo"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .chain(self.cmd.iter().cloned())
-                    .collect(),
-            ),
-            working_dir: Some(WORKDIR.into()),
+            cmd: Some(cmd),
+            working_dir: Some(self.workdir.clone()),
             user: Some(self.user.clone()),
-            network_disabled: Some(true),
-            env: Some(vec![
-                // The root filesystem is read-only, so per-run caches go to the tmpfs.
-                // Caches baked into the image (TEXMFSYSVAR) are still read from there.
-                "HOME=/tmp".into(),
-                "TEXMFVAR=/tmp/texmf-var".into(),
-                "TEXMFCONFIG=/tmp/texmf-config".into(),
-                "SOURCE_DATE_EPOCH=0".into(),
-                "max_print_line=10000".into(),
-            ]),
-            labels: Some(HashMap::from([("texdojo".to_string(), "run".to_string())])),
+            network_disabled: Some(!self.network),
+            env: Some(env),
+            labels: Some(labels),
             host_config: Some(host_config),
             ..Default::default()
         })
@@ -332,15 +431,30 @@ pub async fn build_image(
     tag: &str,
     context_tar: bytes::Bytes,
     build_args: &HashMap<String, String>,
+    on_line: impl FnMut(&str),
+) -> Result<()> {
+    build_image_on(docker, tag, context_tar, build_args, None, on_line).await
+}
+
+/// Like [`build_image`], with the build's `RUN` steps attached to `network`.
+pub async fn build_image_on(
+    docker: &Docker,
+    tag: &str,
+    context_tar: bytes::Bytes,
+    build_args: &HashMap<String, String>,
+    network: Option<&str>,
     mut on_line: impl FnMut(&str),
 ) -> Result<()> {
-    let opts = BuildImageOptionsBuilder::new()
+    let mut opts = BuildImageOptionsBuilder::new()
         .t(tag)
         .dockerfile("Dockerfile")
         .rm(true)
         .forcerm(true)
-        .buildargs(build_args)
-        .build();
+        .buildargs(build_args);
+    if let Some(n) = network {
+        opts = opts.networkmode(n);
+    }
+    let opts = opts.build();
     let mut stream = docker.build_image(opts, None, Some(bollard::body_full(context_tar)));
     while let Some(item) = stream.next().await {
         let info = item.context("building image")?;
@@ -372,7 +486,14 @@ pub async fn image_info(docker: &Docker, image: &str) -> Option<(String, String)
 /// Removes containers left behind by an earlier server process (e.g. after a crash).
 /// Returns how many were removed.
 pub async fn remove_orphans(docker: &Docker) -> Result<usize> {
-    let filters = HashMap::from([("label", vec!["texdojo=run"])]);
+    let mut n = remove_labelled(docker, "texdojo=run").await?;
+    n += remove_labelled(docker, "texdojo=backup").await?;
+    Ok(n)
+}
+
+/// Removes every container with `label` (`key=value`).
+pub async fn remove_labelled(docker: &Docker, label: &str) -> Result<usize> {
+    let filters = HashMap::from([("label", vec![label])]);
     let opts = bollard::query_parameters::ListContainersOptionsBuilder::new()
         .all(true)
         .filters(&filters)
@@ -393,18 +514,221 @@ pub async fn remove_orphans(docker: &Docker) -> Result<usize> {
     Ok(n)
 }
 
+/// Creates and starts a long-lived container (an agent session) and returns its id.
+/// Unlike [`run`], nothing waits for it or removes it.
+pub async fn start_detached(docker: &Docker, spec: &RunSpec, name: Option<&str>) -> Result<String> {
+    let config = spec.container_config()?;
+    let opts = name.map(|n| {
+        bollard::query_parameters::CreateContainerOptionsBuilder::new()
+            .name(n)
+            .build()
+    });
+    let created = docker
+        .create_container(opts, config)
+        .await
+        .context("creating session container")?;
+    if let Err(e) = docker.start_container(&created.id, None).await {
+        let _ = remove_container(docker, &created.id).await;
+        return Err(anyhow::Error::from(e).context("starting session container"));
+    }
+    Ok(created.id)
+}
+
+/// Force-removes a container; a missing one is not an error.
+pub async fn remove_container(docker: &Docker, id: &str) -> Result<()> {
+    let remove = RemoveContainerOptionsBuilder::new()
+        .force(true)
+        .v(true)
+        .build();
+    match docker.remove_container(id, Some(remove)).await {
+        Ok(()) => Ok(()),
+        Err(DockerError::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether a container exists and is running.
+pub async fn is_running(docker: &Docker, id: &str) -> bool {
+    docker
+        .inspect_container(id, None)
+        .await
+        .ok()
+        .and_then(|c| c.state)
+        .and_then(|s| s.running)
+        .unwrap_or(false)
+}
+
+/// An attached `docker exec`: output stream, stdin writer, and its id for resizing.
+pub struct Exec {
+    pub id: String,
+    pub output:
+        std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<LogOutput, DockerError>> + Send>>,
+    pub input: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>,
+}
+
+/// Starts `cmd` in a running container, attached to stdin/stdout/stderr.
+pub async fn exec_attached(
+    docker: &Docker,
+    container: &str,
+    cmd: Vec<String>,
+    user: &str,
+    workdir: &str,
+    tty: bool,
+    env: Vec<String>,
+) -> Result<Exec> {
+    let created = docker
+        .create_exec(
+            container,
+            bollard::models::ExecConfig {
+                attach_stdin: Some(true),
+                attach_stdout: Some(true),
+                attach_stderr: Some(true),
+                tty: Some(tty),
+                env: Some(env),
+                cmd: Some(cmd),
+                user: Some(user.to_string()),
+                working_dir: Some(workdir.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .context("creating exec")?;
+    let started = docker
+        .start_exec(
+            &created.id,
+            Some(bollard::exec::StartExecOptions {
+                detach: false,
+                tty,
+                output_capacity: None,
+            }),
+        )
+        .await
+        .context("starting exec")?;
+    match started {
+        bollard::exec::StartExecResults::Attached { output, input } => Ok(Exec {
+            id: created.id,
+            output,
+            input,
+        }),
+        bollard::exec::StartExecResults::Detached => bail!("exec started detached"),
+    }
+}
+
+/// Exit code of a finished exec.
+pub async fn exec_exit_code(docker: &Docker, exec_id: &str) -> Option<i64> {
+    docker.inspect_exec(exec_id).await.ok()?.exit_code
+}
+
+pub async fn resize_exec(docker: &Docker, exec_id: &str, cols: u32, rows: u32) {
+    let opts = bollard::query_parameters::ResizeExecOptionsBuilder::new()
+        .w(cols.min(10_000) as i32)
+        .h(rows.min(10_000) as i32)
+        .build();
+    let _ = docker.resize_exec(exec_id, opts).await;
+}
+
+/// A tar of `path` inside the container, read into memory (at most `max` bytes).
+/// The Docker daemon resolves the path inside the container, so symlinks in it cannot
+/// point the server at its own files.
+pub async fn download_tar(
+    docker: &Docker,
+    container: &str,
+    path: &str,
+    max: usize,
+) -> Result<Vec<u8>> {
+    let opts = bollard::query_parameters::DownloadFromContainerOptionsBuilder::new()
+        .path(path)
+        .build();
+    let mut stream = docker.download_from_container(container, Some(opts));
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("reading files from the session")?;
+        out.extend_from_slice(&chunk);
+        if out.len() > max {
+            bail!("the working copy is larger than {} MB", max / (1024 * 1024));
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts a tar into `path` inside the container.
+pub async fn upload_tar(docker: &Docker, container: &str, path: &str, tar: Vec<u8>) -> Result<()> {
+    let opts = bollard::query_parameters::UploadToContainerOptionsBuilder::new()
+        .path(path)
+        .no_overwrite_dir_non_dir("true")
+        .build();
+    docker
+        .upload_to_container(container, Some(opts), bollard::body_full(tar.into()))
+        .await
+        .context("writing files into the session")?;
+    Ok(())
+}
+
+/// Size in bytes of an image, or `None` if it is missing.
+pub async fn image_size(docker: &Docker, image: &str) -> Option<i64> {
+    docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await
+        .ok()?
+        .size
+}
+
+/// Removes an image; a missing one is not an error.
+pub async fn remove_image(docker: &Docker, image: &str) -> Result<()> {
+    match docker
+        .remove_image(
+            image,
+            None::<bollard::query_parameters::RemoveImageOptions>,
+            None,
+        )
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(DockerError::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Ids of containers carrying `label` (`key=value`), running or not.
+pub async fn list_labelled(
+    docker: &Docker,
+    label: &str,
+) -> Result<Vec<(String, HashMap<String, String>)>> {
+    let filters = HashMap::from([("label", vec![label])]);
+    let opts = bollard::query_parameters::ListContainersOptionsBuilder::new()
+        .all(true)
+        .filters(&filters)
+        .build();
+    Ok(docker
+        .list_containers(Some(opts))
+        .await?
+        .into_iter()
+        .filter_map(|c| Some((c.id?, c.labels.unwrap_or_default())))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn spec() -> RunSpec {
-        RunSpec {
-            host_workspace: "/srv/texdojo/envs/abc".into(),
-            cmd: compile_command(Engine::Lualatex, "main.tex", false),
-            image: "texlive/texlive:latest".into(),
-            user: "1000:1000".into(),
-            limits: Limits::default(),
-        }
+        RunSpec::tex(
+            "texlive/texlive:latest",
+            "1000:1000",
+            Limits::default(),
+            vec![
+                Mount::ro("/srv/texdojo/documents/abc/snap", WORKDIR),
+                Mount::rw("/srv/texdojo/documents/abc/build", BUILDDIR),
+            ],
+            compile_command(Engine::Lualatex, "main.tex", false, false),
+        )
     }
 
     #[test]
@@ -426,14 +750,18 @@ mod tests {
         assert_eq!(host.memory, host.memory_swap);
         assert_eq!(
             host.binds.unwrap(),
-            vec!["/srv/texdojo/envs/abc:/work:rw".to_string()]
+            vec![
+                "/srv/texdojo/documents/abc/snap:/work:ro".to_string(),
+                "/srv/texdojo/documents/abc/build:/build:rw".to_string()
+            ]
         );
     }
 
     #[test]
     fn command_has_no_shell_escape() {
-        let cmd = compile_command(Engine::Lualatex, "main.tex", false);
+        let cmd = compile_command(Engine::Lualatex, "main.tex", false, false);
         assert_eq!(cmd.first().map(String::as_str), Some("latexmk"));
+        assert!(cmd.contains(&"-outdir=/build".to_string()));
         assert!(cmd.contains(&"-lualatex".to_string()));
         assert!(cmd.contains(&"-norc".to_string()));
         assert!(!cmd.iter().any(|a| a.contains("shell-escape")));
@@ -443,8 +771,9 @@ mod tests {
 
     #[test]
     fn forced_compile_reruns_latexmk() {
-        let cmd = compile_command(Engine::Lualatex, "main.tex", true);
+        let cmd = compile_command(Engine::Lualatex, "main.tex", true, true);
         assert!(cmd.contains(&"-g".to_string()));
+        assert!(cmd.contains(&"-shell-escape".to_string()));
         assert_eq!(cmd.last().map(String::as_str), Some("main.tex"));
     }
 
@@ -454,7 +783,7 @@ mod tests {
         s.user = "0:0".into();
         assert!(s.container_config().is_err());
         let mut s = spec();
-        s.host_workspace = "/a:/etc".into();
+        s.mounts[0].host = "/a:/etc".into();
         assert!(s.container_config().is_err());
     }
 }

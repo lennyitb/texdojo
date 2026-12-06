@@ -12,7 +12,8 @@ use bollard::container::LogOutput;
 use bollard::Docker;
 use clap::{Parser, ValueEnum};
 use texdojo_runner::{
-    compile_command, ensure_image, run as run_container, workspace_user, Engine, Limits, RunSpec,
+    compile_command, ensure_image, run as run_container, workspace_user, Engine, Limits, Mount,
+    RunSpec, BUILDDIR, WORKDIR,
 };
 
 #[derive(Parser, Debug)]
@@ -91,19 +92,21 @@ async fn run() -> Result<ExitCode> {
         .dir
         .canonicalize()
         .with_context(|| format!("{} not found", args.dir.display()))?;
-    let spec = RunSpec {
-        user: args.user.clone().unwrap_or_else(|| workspace_user(&dir)),
-        host_workspace: dir.to_string_lossy().into_owned(),
-        cmd: compile_command(args.engine.into(), &args.main, false),
-        image: args.image,
-        limits: Limits {
+    let host = dir.to_string_lossy().into_owned();
+    let spec = RunSpec::tex(
+        &args.image,
+        &args.user.clone().unwrap_or_else(|| workspace_user(&dir)),
+        Limits {
             memory_bytes: args.memory_mb * 1024 * 1024,
             cpus: args.cpus,
             pids: args.pids,
             timeout: Duration::from_secs(args.timeout),
             ..Limits::default()
         },
-    };
+        // Build output goes next to the sources, as with a local latexmk.
+        vec![Mount::rw(&host, WORKDIR), Mount::rw(&host, BUILDDIR)],
+        compile_command(args.engine.into(), &args.main, false, false),
+    );
 
     eprintln!("texdojo: compiling {} in a fresh container", args.main);
     let outcome = run_container(&docker, &spec, |out| {

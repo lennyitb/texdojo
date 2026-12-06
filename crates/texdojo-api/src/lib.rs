@@ -48,36 +48,133 @@ impl Engine {
     }
 }
 
-/// One document's stored workspace.
+/// A document: a permanent git repository on the server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Env {
+pub struct Document {
     pub id: String,
-    pub name: String,
+    /// Short name; also the SSH username that opens the document.
+    pub slug: String,
+    pub title: String,
+    pub tags: Vec<String>,
     pub engine: Engine,
-    /// Main file, relative to the workspace root.
+    /// Main file, relative to the document root.
     pub main: String,
-    /// RFC 3339.
+    /// Commit at the tip of the main line.
+    pub head: Option<String>,
     pub created_at: String,
-    pub last_compiled_at: Option<String>,
-    /// Exit code of the last compile; `None` if never compiled or killed at the time limit.
-    pub last_exit_code: Option<i64>,
+    pub updated_at: String,
+    pub archived: bool,
+    /// Who made the last commit on the main line.
+    pub last_editor: Option<String>,
+    pub last_build: Option<BuildSummary>,
+    pub last_good_build: Option<BuildSummary>,
+    /// Extra packages declared in `texdojo.toml`, as `kind:name`.
+    pub packages: Vec<String>,
+    pub shell_escape: ShellEscape,
+    /// Ready-to-paste SSH line, when the SSH gateway is on.
+    pub ssh: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CreateEnv {
-    pub name: String,
+pub struct ShellEscape {
+    /// `[build] shell_escape = true` in the head's `texdojo.toml`.
+    pub requested: bool,
+    /// The owner approved it; builds use it only when both are true.
+    pub approved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildSummary {
+    pub id: String,
+    pub commit: String,
+    pub status: BuildStatus,
+    pub started_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuildStatus {
+    Running,
+    Ok,
+    Failed,
+    Timeout,
+    Error,
+}
+
+impl BuildStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BuildStatus::Running => "running",
+            BuildStatus::Ok => "ok",
+            BuildStatus::Failed => "failed",
+            BuildStatus::Timeout => "timeout",
+            BuildStatus::Error => "error",
+        }
+    }
+    pub fn parse(s: &str) -> BuildStatus {
+        match s {
+            "running" => BuildStatus::Running,
+            "ok" => BuildStatus::Ok,
+            "failed" => BuildStatus::Failed,
+            "timeout" => BuildStatus::Timeout,
+            _ => BuildStatus::Error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Build {
+    pub id: String,
+    pub document: String,
+    pub commit: String,
+    pub status: BuildStatus,
+    pub started_at: String,
+    pub duration_ms: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub warnings: Option<i64>,
+    /// Whether the PDF is still kept for this build's commit.
+    pub has_pdf: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateDocument {
+    pub title: String,
+    #[serde(default)]
+    pub slug: Option<String>,
     #[serde(default)]
     pub engine: Option<Engine>,
     #[serde(default)]
     pub main: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// `article` (default), `empty`, or the id or slug of a document to copy.
+    #[serde(default)]
+    pub template: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct CompileRequest {
-    /// Overrides (and updates) the environment's main file.
+pub struct UpdateDocument {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub engine: Option<Engine>,
     #[serde(default)]
     pub main: Option<String>,
-    /// Overrides (and updates) the environment's engine.
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BuildRequest {
+    /// Commit, tag or branch to compile; the head by default.
+    #[serde(default)]
+    pub rev: Option<String>,
+    /// Overrides (and saves) the document's main file.
+    #[serde(default)]
+    pub main: Option<String>,
+    /// Overrides (and saves) the document's engine.
     #[serde(default)]
     pub engine: Option<Engine>,
 }
@@ -88,21 +185,238 @@ pub struct ExecRequest {
     pub cmd: Vec<String>,
 }
 
-/// Files in a workspace and their SHA-256, keyed by relative path with `/` separators.
+/// Files at a commit and their git blob ids, keyed by relative path with `/` separators.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Manifest {
+pub struct FileList {
+    /// The commit listed; `None` for a document with no commits.
+    pub commit: Option<String>,
     pub files: BTreeMap<String, String>,
 }
 
+/// First entry (`.texdojo/sync.json`) of a sync upload.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct DeleteFiles {
-    pub paths: Vec<String>,
+pub struct SyncHeader {
+    /// The commit the local copy started from. A sync whose base is not the head is refused with 409.
+    pub base: Option<String>,
+    #[serde(default)]
+    pub delete: Vec<String>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
+
+/// Path of the sync header inside an upload.
+pub const SYNC_HEADER: &str = ".texdojo/sync.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncResult {
     pub written: usize,
     pub deleted: usize,
+    /// Head after the sync.
+    pub commit: Option<String>,
+    /// Whether the sync made a new commit.
+    pub committed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Version {
+    pub commit: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    /// Set on commits an agent made.
+    pub agent: Option<String>,
+    pub session: Option<String>,
+    pub message: String,
+    pub time: String,
+    pub tags: Vec<String>,
+    pub build: Option<BuildStatus>,
+    pub has_pdf: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagRequest {
+    pub name: String,
+    #[serde(default)]
+    pub rev: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreRequest {
+    pub rev: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IdentityKind {
+    Owner,
+    Agent,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Identity {
+    pub id: String,
+    pub name: String,
+    pub kind: IdentityKind,
+    /// Document ids or slugs this identity may open; `["*"]` for all.
+    pub documents: Vec<String>,
+    pub created_at: String,
+    pub keys: Vec<SshKey>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateIdentity {
+    pub name: String,
+    #[serde(default)]
+    pub documents: Vec<String>,
+    /// An OpenSSH public key line to register with it.
+    #[serde(default)]
+    pub ssh_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityCreated {
+    pub identity: Identity,
+    /// Shown once; the server keeps only its hash.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateIdentity {
+    #[serde(default)]
+    pub documents: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshKey {
+    pub fingerprint: String,
+    pub identity: String,
+    pub algorithm: String,
+    pub comment: String,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddKey {
+    pub public_key: String,
+    /// Identity id or name; the caller's own identity by default.
+    #[serde(default)]
+    pub identity: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionStatus {
+    /// Running; the agent can work in it.
+    Active,
+    /// Ended and fast-forwarded into the main line.
+    Merged,
+    /// Ended, but the main line moved meanwhile: the branch waits for review.
+    Review,
+    /// Ended with nothing to merge, or discarded after review.
+    Closed,
+}
+
+impl SessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionStatus::Active => "active",
+            SessionStatus::Merged => "merged",
+            SessionStatus::Review => "review",
+            SessionStatus::Closed => "closed",
+        }
+    }
+    pub fn parse(s: &str) -> SessionStatus {
+        match s {
+            "active" => SessionStatus::Active,
+            "merged" => SessionStatus::Merged,
+            "review" => SessionStatus::Review,
+            _ => SessionStatus::Closed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub document: String,
+    pub slug: String,
+    pub identity: String,
+    pub branch: String,
+    /// Main-line commit the branch started from.
+    pub base: String,
+    pub last_commit: Option<String>,
+    pub status: SessionStatus,
+    pub started_at: String,
+    pub last_active_at: String,
+    pub ended_at: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SaveRequest {
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveResult {
+    pub commit: Option<String>,
+    pub committed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndResult {
+    pub session: Session,
+    /// What happened to the branch, in words.
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DepsStatus {
+    pub manifest_hash: String,
+    pub packages: Vec<String>,
+    /// Image builds and sessions run on.
+    pub image: String,
+    pub present: bool,
+    pub size_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageUsage {
+    pub package: String,
+    pub documents: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupStatus {
+    pub snapshots_enabled: bool,
+    /// The restic repository with any credentials removed.
+    pub repository: Option<String>,
+    pub last_snapshot_at: Option<String>,
+    pub last_run: Option<BackupRun>,
+    pub last_drill: Option<BackupRun>,
+    pub next_run_at: Option<String>,
+    pub mirror_enabled: bool,
+    pub mirror: Vec<MirrorState>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRun {
+    pub kind: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirrorState {
+    pub document: String,
+    pub remote: String,
+    pub pushed: Option<String>,
+    pub head: Option<String>,
+    pub last_error: Option<String>,
+    pub last_attempt_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +439,14 @@ pub struct Health {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WhoAmI {
+    pub identity: String,
+    pub name: String,
+    pub kind: IdentityKind,
+    pub ssh: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub error: String,
 }
@@ -141,6 +463,8 @@ pub enum Stream {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum Event {
+    /// A build started: its id and the commit it compiles.
+    Started { build_id: String, commit: String },
     /// A chunk of output, not necessarily a whole line.
     Log { stream: Stream, text: String },
     /// The run ended. `exit_code` is `None` when it was killed at the time limit.
@@ -151,6 +475,71 @@ pub enum Event {
     },
     /// The run could not start or broke off.
     Error { message: String },
+}
+
+/// Git's blob id (SHA-1 of `blob <len>\0<data>`) of a file's contents, in hex.
+pub fn git_blob_id_reader(mut r: impl Read, len: u64) -> std::io::Result<String> {
+    use sha1::Digest as _;
+    let mut h = sha1::Sha1::new();
+    h.update(format!("blob {len}\0").as_bytes());
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+pub fn git_blob_id_file(path: &Path) -> std::io::Result<String> {
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    git_blob_id_reader(f, len)
+}
+
+pub fn git_blob_id(data: &[u8]) -> String {
+    git_blob_id_reader(data, data.len() as u64).unwrap_or_default()
+}
+
+/// Whether `slug` is a valid document slug: 1-40 of `a-z 0-9 -`, starting with a letter or digit.
+pub fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 40
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+}
+
+/// A slug made from a title: `My Lab Report (v2)` gives `my-lab-report-v2`.
+pub fn slugify(title: &str) -> String {
+    let mut out = String::new();
+    for c in title.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let s = out.trim_end_matches('-').to_string();
+    if s.is_empty() {
+        "doc".into()
+    } else {
+        s
+    }
+}
+
+/// Files and folders never committed, whatever the ignore files say.
+pub fn always_ignored(rel: &str) -> bool {
+    rel.split('/').any(|c| {
+        c.starts_with('.') || c == "__pycache__" || c.starts_with("_minted") || c.ends_with(".pyc")
+    })
 }
 
 /// Checks a client-supplied relative path and returns it as a `PathBuf`.
@@ -274,6 +663,28 @@ mod tests {
         assert!(!is_build_artifact("main.tex", "main"));
         assert!(!is_build_artifact("refs.bib", "main"));
         assert_eq!(main_stem("dir/thesis.tex"), "thesis");
+    }
+
+    #[test]
+    fn blob_ids_match_git() {
+        // `printf hello | git hash-object --stdin`
+        assert_eq!(
+            git_blob_id(b"hello"),
+            "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
+        );
+        assert_eq!(git_blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+    }
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slugify("My Lab Report (v2)"), "my-lab-report-v2");
+        assert_eq!(slugify("!!!"), "doc");
+        assert!(valid_slug("rc-lab"));
+        assert!(!valid_slug("-x"));
+        assert!(!valid_slug("Rc"));
+        assert!(always_ignored(".git/config"));
+        assert!(always_ignored("figs/__pycache__/a.pyc"));
+        assert!(!always_ignored("figs/a.pdf"));
     }
 
     #[test]

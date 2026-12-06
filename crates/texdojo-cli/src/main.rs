@@ -1,29 +1,31 @@
-//! `texdojo`: compile LaTeX on a TeX dojo server as if it were local.
+//! `texdojo`: work on TeX dojo documents from your editor and shell.
 
 mod client;
 mod project;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use reqwest::Method;
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use texdojo_api::{
-    main_stem, CompileRequest, CreateEnv, DeleteFiles, Engine, Env, ExecRequest, Health, ImageInfo,
-    Manifest, SyncResult,
+    always_ignored, main_stem, AddKey, BackupStatus, Build, BuildRequest, CreateDocument,
+    CreateIdentity, DepsStatus, Document, EndResult, Engine, ExecRequest, FileList, Health,
+    Identity, IdentityCreated, ImageInfo, PackageUsage, RestoreRequest, SaveResult, Session,
+    SshKey, SyncHeader, SyncResult, TagRequest, UpdateDocument, UpdateIdentity, Version, WhoAmI,
 };
 
-use crate::client::{is_not_found, Client};
+use crate::client::{is_not_found, is_status, Client};
 use crate::project::State;
 
 #[derive(Parser)]
 #[command(
     name = "texdojo",
     version,
-    about = "Compile LaTeX on a TeX dojo server: each document in its own throwaway container"
+    about = "Work on TeX dojo documents: versioned LaTeX documents compiled in throwaway containers"
 )]
 struct Cli {
     /// Server URL, e.g. https://lenny.zone/texdojo (default: TEXDOJO_URL or the saved login).
@@ -46,26 +48,178 @@ enum Cmd {
         #[arg(long = "with-token")]
         with_token: Option<String>,
     },
-    /// Sync a document, compile it remotely and download the PDF, log and SyncTeX.
-    Build(BuildArgs),
-    /// Upload changed files without compiling.
-    Sync(DocArgs),
-    /// Run an allowed TeX tool in the document's environment, e.g. `texdojo exec kpsewhich lennylab.cls`.
-    Exec {
+    /// Show who the token belongs to.
+    Whoami,
+    /// Create a document. In a folder with .tex files, uploads them; otherwise starts from a template.
+    New {
+        /// Title (default: the folder's name).
+        title: Option<String>,
+        #[arg(long)]
+        slug: Option<String>,
+        /// `article`, `empty`, or a document to copy.
+        #[arg(long)]
+        template: Option<String>,
+        #[arg(short, long, value_enum)]
+        engine: Option<EngineArg>,
+        /// Main file (default main.tex).
+        #[arg(long)]
+        main: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Folder to link (default: the current one).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// List documents.
+    Ls {
+        /// Search titles and slugs.
+        #[arg(short, long)]
+        query: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        /// Only documents last edited by this author.
+        #[arg(long)]
+        editor: Option<String>,
+        #[arg(long)]
+        archived: bool,
+    },
+    /// Show a document.
+    Show { doc: Option<String> },
+    /// Download a document into a new folder.
+    Clone {
+        doc: String,
+        dir: Option<PathBuf>,
+        /// A version other than the head (read-only copy; not linked).
+        #[arg(long)]
+        rev: Option<String>,
+    },
+    /// Upload changed files as one new version.
+    #[command(alias = "sync")]
+    Push {
         #[command(flatten)]
         doc: DocArgs,
+        /// Version message.
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Bring server changes into this folder. Files changed on both sides are kept and
+    /// the server's copy is written next to them as `<file>.theirs`.
+    Pull {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Push, compile remotely and download the PDF, log and SyncTeX.
+    Build(BuildArgs),
+    /// Version history.
+    Log {
+        doc: Option<String>,
+        /// Only versions by this author (you, or an agent's name).
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Text diff between two versions (default: the head and its parent).
+    Diff {
+        from: Option<String>,
+        to: Option<String>,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Name a version, e.g. `texdojo tag submitted`.
+    Tag {
+        name: String,
+        /// Version to tag (default: the head).
+        rev: Option<String>,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Make a new version with an old version's files (history is never rewritten).
+    Restore {
+        rev: String,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Download the PDF of a version (the head by default) and open it.
+    Open {
+        #[arg(long)]
+        rev: Option<String>,
+        #[arg(long)]
+        doc: Option<String>,
+        /// Only download; don't open a viewer.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Recent builds.
+    Builds { doc: Option<String> },
+    /// Run an allowed TeX tool against the head, e.g. `texdojo exec kpsewhich lennylab.cls`.
+    Exec {
+        #[arg(long)]
+        doc: Option<String>,
         /// Program and arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
-    /// List environments on the server.
-    Envs,
-    /// Destroy an environment and its files on the server (default: this document's).
-    Destroy {
-        /// Environment id; defaults to the one for the current folder.
-        id: Option<String>,
+    /// Print the paste-ready SSH line for a document.
+    Connect { doc: Option<String> },
+    /// Add `<slug>.texdojo` host entries to ~/.ssh/config (all documents by default).
+    SshConfig {
+        doc: Option<String>,
+        /// Print the entries instead of writing them.
         #[arg(long)]
-        root: Option<PathBuf>,
+        print: bool,
+    },
+    /// Approve the shell escape a document's texdojo.toml asks for.
+    Approve {
+        doc: Option<String>,
+        /// Withdraw the approval.
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// The document's extra packages (texdojo.toml).
+    Deps {
+        #[command(subcommand)]
+        cmd: DepsCmd,
+    },
+    /// Which extra packages documents use (candidates for the base image).
+    Packages,
+    /// SSH keys: yours, or an agent's.
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
+    },
+    /// Agents: named identities with their own token, keys and documents.
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
+    /// Agent sessions.
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    /// Session branches waiting for review.
+    Review {
+        #[command(subcommand)]
+        cmd: Option<ReviewCmd>,
+    },
+    /// Snapshots and the git mirror.
+    Backup {
+        #[command(subcommand)]
+        cmd: BackupCmd,
+    },
+    /// Hide a document from the list (or bring it back with --undo).
+    Archive {
+        doc: Option<String>,
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Delete an archived document and its history for good.
+    Rm {
+        doc: String,
+        /// Must repeat the document's slug.
+        #[arg(long)]
+        confirm: String,
     },
     /// Rebuild the compile image with the latest class repos (and fonts).
     Classes {
@@ -82,6 +236,102 @@ enum ClassesCmd {
     Sync,
 }
 
+#[derive(Subcommand)]
+enum DepsCmd {
+    /// Show the head's packages and whether their layer is built.
+    Status { doc: Option<String> },
+    /// Build the package layer for the head's texdojo.toml now.
+    Apply { doc: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Register a public key (default ~/.ssh/id_ed25519.pub) for you or an agent.
+    Add {
+        file: Option<PathBuf>,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    Ls,
+    Rm {
+        fingerprint: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Register an agent; prints its token once.
+    Add {
+        name: String,
+        /// Documents it may open (slugs), or `*` for all.
+        #[arg(long = "doc", required = true)]
+        docs: Vec<String>,
+        /// Its SSH public key file.
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+    Ls,
+    /// Change the documents an agent may open.
+    Scope {
+        name: String,
+        #[arg(long = "doc", required = true)]
+        docs: Vec<String>,
+    },
+    /// Issue a new token (the old one stops working).
+    Token {
+        name: String,
+    },
+    Rm {
+        name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// List sessions (active ones by default).
+    Ls {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Open (or reuse) your session on a document.
+    Open { doc: Option<String> },
+    /// Commit a session's working copy now.
+    Save {
+        id: String,
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// Run a command in a session's container.
+    Exec {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// End a session: save, then merge (or flag for review).
+    End { id: String },
+}
+
+#[derive(Subcommand)]
+enum ReviewCmd {
+    /// Branches waiting for review.
+    Ls,
+    /// Show what a branch changes.
+    Diff { id: String },
+    /// Merge a branch into the main line.
+    Merge { id: String },
+    /// Drop a branch.
+    Discard { id: String },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    Status,
+    /// Take a snapshot now.
+    Run,
+    /// Restore the latest snapshot to scratch and check it.
+    Drill,
+}
+
 #[derive(clap::Args, Clone)]
 struct DocArgs {
     /// Main .tex file (default: the saved one, or main.tex in the current folder).
@@ -95,9 +345,15 @@ struct DocArgs {
 struct BuildArgs {
     #[command(flatten)]
     doc: DocArgs,
-    /// TeX engine (default: the environment's, initially lualatex).
+    /// TeX engine (default: the document's, initially lualatex).
     #[arg(short, long, value_enum)]
     engine: Option<EngineArg>,
+    /// Compile this version instead of pushing and compiling the head.
+    #[arg(long)]
+    rev: Option<String>,
+    /// Version message for the push.
+    #[arg(short, long)]
+    message: Option<String>,
     /// Don't download the PDF, log and SyncTeX afterwards.
     #[arg(long)]
     no_download: bool,
@@ -159,73 +415,562 @@ async fn main() -> ExitCode {
     }
 }
 
+fn short(s: &str) -> &str {
+    &s[..s.len().min(10)]
+}
+
+fn enc(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The document named on the command line, or the one linked to the current folder.
+fn doc_key(c: &Client, doc: Option<&str>) -> Result<String> {
+    if let Some(d) = doc {
+        return Ok(d.to_string());
+    }
+    let cwd = std::env::current_dir()?;
+    let mut dir: Option<&Path> = Some(&cwd);
+    while let Some(d) = dir {
+        if let Some(s) = project::load_state(d) {
+            if s.server == c.base() {
+                return Ok(s.doc_id);
+            }
+        }
+        dir = d.parent();
+    }
+    bail!("this folder is not linked to a document; name one (see `texdojo ls`)")
+}
+
 async fn run(cli: Cli) -> Result<ExitCode> {
     match &cli.cmd {
         Cmd::Login { server, with_token } => login(server, with_token.clone()).await,
-        Cmd::Build(args) => build(&client(&cli)?, args).await,
-        Cmd::Sync(doc) => {
-            let c = client(&cli)?;
-            let doc = Doc::resolve(doc)?;
-            let env = ensure_env(&c, &doc).await?;
-            sync(&c, &doc, &env.id).await?;
+        Cmd::Whoami => {
+            let w: WhoAmI = client(&cli)?.get("/whoami").await?;
+            println!("{} ({:?})", w.name, w.kind);
+            if let Some(ssh) = w.ssh {
+                println!("ssh gateway {ssh}");
+            }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Exec { doc, cmd } => {
+        Cmd::New {
+            title,
+            slug,
+            template,
+            engine,
+            main,
+            tags,
+            dir,
+        } => {
             let c = client(&cli)?;
-            let doc = Doc::resolve(doc)?;
-            let env = ensure_env(&c, &doc).await?;
-            sync(&c, &doc, &env.id).await?;
-            let end = c
-                .stream(
-                    &format!("/envs/{}/exec", env.id),
-                    &ExecRequest { cmd: cmd.clone() },
+            let root = match dir {
+                Some(d) => {
+                    std::fs::create_dir_all(d)?;
+                    d.canonicalize()?
+                }
+                None => std::env::current_dir()?,
+            };
+            if project::load_state(&root).is_some_and(|s| s.server == c.base()) {
+                bail!("{} is already linked to a document", root.display());
+            }
+            let main = main.clone().unwrap_or_else(|| "main.tex".into());
+            let has_tex = std::fs::read_dir(&root)?
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "tex"));
+            let title = title.clone().unwrap_or_else(|| {
+                root.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Untitled".into())
+            });
+            let template = template
+                .clone()
+                .or_else(|| has_tex.then(|| "empty".to_string()));
+            let d: Document = c
+                .send_json(
+                    Method::POST,
+                    "/documents",
+                    &CreateDocument {
+                        title,
+                        slug: slug.clone(),
+                        engine: engine.map(Engine::from),
+                        main: Some(main.clone()),
+                        tags: tags.clone(),
+                        template,
+                    },
                 )
                 .await?;
-            Ok(exit_code(end.exit_code, end.timed_out))
-        }
-        Cmd::Envs => {
-            let envs: Vec<Env> = client(&cli)?.get("/envs").await?;
-            if envs.is_empty() {
-                println!("no environments");
+            let mut state = State {
+                server: c.base().to_string(),
+                doc_id: d.id.clone(),
+                slug: d.slug.clone(),
+                base: d.head.clone(),
+            };
+            if has_tex {
+                project::save_state(&root, &state)?;
+                let doc = Doc {
+                    root: root.clone(),
+                    main,
+                };
+                push(&c, &doc, &mut state, Some("Import")).await?;
+            } else {
+                let tgz = c
+                    .get_bytes(&format!("/documents/{}/archive", d.id))
+                    .await?
+                    .context("no files")?;
+                project::extract(&root, &tgz, None)?;
+                project::save_state(&root, &state)?;
             }
-            for e in envs {
-                let last = match (e.last_compiled_at, e.last_exit_code) {
-                    (Some(at), Some(0)) => format!("ok at {at}"),
-                    (Some(at), Some(code)) => format!("failed ({code}) at {at}"),
-                    (Some(at), None) => format!("timed out at {at}"),
-                    _ => "never compiled".into(),
+            println!("created {} ({}) in {}", d.slug, d.title, root.display());
+            if let Some(ssh) = &d.ssh {
+                println!("connect: {ssh}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Ls {
+            query,
+            tag,
+            editor,
+            archived,
+        } => {
+            let c = client(&cli)?;
+            let mut q = vec![];
+            if let Some(v) = query {
+                q.push(format!("q={}", enc(v)));
+            }
+            if let Some(v) = tag {
+                q.push(format!("tag={}", enc(v)));
+            }
+            if let Some(v) = editor {
+                q.push(format!("editor={}", enc(v)));
+            }
+            if *archived {
+                q.push("archived=true".into());
+            }
+            let docs: Vec<Document> = c.get(&format!("/documents?{}", q.join("&"))).await?;
+            if docs.is_empty() {
+                println!("no documents");
+            }
+            for d in docs {
+                let build = match &d.last_build {
+                    Some(b) => format!("{:?}", b.status).to_lowercase(),
+                    None => "never built".into(),
                 };
                 println!(
-                    "{}  {:<24} {:<9} {:<20} {last}",
-                    e.id,
-                    e.name,
-                    e.engine.as_str(),
-                    e.main
+                    "{:<24} {:<32} {:<10} {:<12} {}{}",
+                    d.slug,
+                    trunc(&d.title, 32),
+                    d.last_editor.clone().unwrap_or_default(),
+                    build,
+                    &d.updated_at[..d.updated_at.len().min(16)],
+                    if d.tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [{}]", d.tags.join(", "))
+                    }
                 );
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Destroy { id, root } => {
+        Cmd::Show { doc } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let d: Document = c.get(&format!("/documents/{}", enc(&key))).await?;
+            print_doc(&d);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Clone { doc, dir, rev } => {
+            let c = client(&cli)?;
+            let d: Document = c.get(&format!("/documents/{}", enc(doc))).await?;
+            let root = dir.clone().unwrap_or_else(|| PathBuf::from(&d.slug));
+            if root.exists() && std::fs::read_dir(&root)?.next().is_some() {
+                bail!("{} exists and is not empty", root.display());
+            }
+            std::fs::create_dir_all(&root)?;
+            let path = match rev {
+                Some(r) => format!("/documents/{}/archive?rev={}", d.id, enc(r)),
+                None => format!("/documents/{}/archive", d.id),
+            };
+            let tgz = c.get_bytes(&path).await?.context("no files")?;
+            let n = project::extract(&root, &tgz, None)?.len();
+            if rev.is_none() {
+                let files: FileList = c.get(&format!("/documents/{}/files", d.id)).await?;
+                project::save_state(
+                    &root,
+                    &State {
+                        server: c.base().to_string(),
+                        doc_id: d.id.clone(),
+                        slug: d.slug.clone(),
+                        base: files.commit,
+                    },
+                )?;
+            }
+            println!("cloned {} ({n} files) into {}", d.slug, root.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Push { doc, message } => {
+            let c = client(&cli)?;
+            let doc = Doc::resolve(doc)?;
+            let mut state = ensure_doc(&c, &doc).await?;
+            push(&c, &doc, &mut state, message.as_deref()).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Pull { root } => {
             let c = client(&cli)?;
             let root = match root {
                 Some(r) => r.clone(),
                 None => std::env::current_dir()?,
             };
-            let id = match id {
-                Some(id) => id.clone(),
+            let mut state = project::load_state(&root)
+                .filter(|s| s.server == c.base())
+                .context("this folder is not linked to a document (see `texdojo clone`)")?;
+            let conflicts = pull(&c, &root, &mut state).await?;
+            Ok(if conflicts > 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            })
+        }
+        Cmd::Build(args) => build(&client(&cli)?, args).await,
+        Cmd::Log { doc, author, limit } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let mut path = format!("/documents/{}/versions?limit={limit}", enc(&key));
+            if let Some(a) = author {
+                path.push_str(&format!("&author={}", enc(a)));
+            }
+            let vs: Vec<Version> = c.get(&path).await?;
+            for v in vs {
+                let who = match &v.agent {
+                    Some(a) => format!("{a} (agent)"),
+                    None => v.author.clone(),
+                };
+                let mut flags = Vec::new();
+                if !v.tags.is_empty() {
+                    flags.push(format!("tag: {}", v.tags.join(", ")));
+                }
+                if let Some(b) = v.build {
+                    flags.push(format!("build {}", format!("{b:?}").to_lowercase()));
+                }
+                if v.has_pdf {
+                    flags.push("pdf".into());
+                }
+                println!(
+                    "{}  {}  {:<18} {}{}",
+                    short(&v.commit),
+                    &v.time[..v.time.len().min(16)],
+                    trunc(&who, 18),
+                    v.message,
+                    if flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ({})", flags.join("; "))
+                    }
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Diff { from, to, doc } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let mut q = vec![];
+            match (from, to) {
+                (Some(f), None) => {
+                    q.push(format!("from={}", enc(f)));
+                }
+                (Some(f), Some(t)) => {
+                    q.push(format!("from={}", enc(f)));
+                    q.push(format!("to={}", enc(t)));
+                }
+                _ => {}
+            }
+            let text = c
+                .get_text(&format!("/documents/{}/diff?{}", enc(&key), q.join("&")))
+                .await?;
+            print!("{text}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Tag { name, rev, doc } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let v: Version = c
+                .send_json(
+                    Method::POST,
+                    &format!("/documents/{}/tags", enc(&key)),
+                    &TagRequest {
+                        name: name.clone(),
+                        rev: rev.clone(),
+                    },
+                )
+                .await?;
+            println!("tagged {} as {name}", short(&v.commit));
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Restore { rev, doc } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let r: SyncResult = c
+                .send_json(
+                    Method::POST,
+                    &format!("/documents/{}/restore", enc(&key)),
+                    &RestoreRequest { rev: rev.clone() },
+                )
+                .await?;
+            println!(
+                "restored {rev} as new version {}; run `texdojo pull` to update this folder",
+                short(r.commit.as_deref().unwrap_or(""))
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Open { rev, doc, no_open } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let d: Document = c.get(&format!("/documents/{}", enc(&key))).await?;
+            let path = match rev {
+                Some(r) => format!("/documents/{}/pdf?rev={}", d.id, enc(r)),
+                None => format!("/documents/{}/pdf", d.id),
+            };
+            let data = match c.get_bytes(&path).await? {
+                Some(d) => d,
                 None => {
-                    project::load_state(&root)
-                        .context("no environment for this folder; pass an id (see `texdojo envs`)")?
-                        .env_id
+                    bail!("no PDF kept for that version; compile it with `texdojo build --rev`")
                 }
             };
-            match c.delete(&format!("/envs/{id}")).await {
-                Ok(()) => println!("destroyed {id}"),
-                Err(e) if is_not_found(&e) => println!("{id} was already gone"),
-                Err(e) => return Err(e),
+            let name = format!(
+                "{}{}.pdf",
+                d.slug,
+                rev.as_deref().map(|r| format!("@{r}")).unwrap_or_default()
+            )
+            .replace('/', "_");
+            let out = std::env::temp_dir().join(name);
+            project::write_atomic(&out, &data)?;
+            println!("{}", out.display());
+            if !no_open {
+                let viewer = if cfg!(target_os = "macos") {
+                    "open"
+                } else {
+                    "xdg-open"
+                };
+                let _ = std::process::Command::new(viewer).arg(&out).spawn();
             }
-            if project::load_state(&root).is_some_and(|s| s.env_id == id) {
-                project::clear_state(&root);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Builds { doc } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let bs: Vec<Build> = c.get(&format!("/documents/{}/builds", enc(&key))).await?;
+            for b in bs {
+                println!(
+                    "{}  {}  {:<8} {:>6.1}s  {} warning(s){}",
+                    short(&b.commit),
+                    &b.started_at[..b.started_at.len().min(16)],
+                    format!("{:?}", b.status).to_lowercase(),
+                    b.duration_ms.unwrap_or(0) as f64 / 1000.0,
+                    b.warnings.unwrap_or(0),
+                    if b.has_pdf { "  pdf" } else { "" }
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Exec { doc, cmd } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let end = c
+                .stream(
+                    &format!("/documents/{}/exec", enc(&key)),
+                    &ExecRequest { cmd: cmd.clone() },
+                )
+                .await?;
+            Ok(exit_code(end.exit_code, end.timed_out))
+        }
+        Cmd::Connect { doc } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let d: Document = c.get(&format!("/documents/{}", enc(&key))).await?;
+            match d.ssh {
+                Some(s) => println!("{s}"),
+                None => bail!("the server has no SSH gateway configured (TEXDOJO_SSH_HOST)"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::SshConfig { doc, print } => ssh_config(&client(&cli)?, doc.as_deref(), *print).await,
+        Cmd::Approve { doc, revoke } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let d: Document = c
+                .send_json(
+                    Method::POST,
+                    &format!("/documents/{}/approve", enc(&key)),
+                    &serde_json::json!({ "approve": !revoke }),
+                )
+                .await?;
+            println!(
+                "shell escape for {}: {}",
+                d.slug,
+                if d.shell_escape.approved {
+                    "approved"
+                } else {
+                    "not approved"
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Deps { cmd } => {
+            let c = client(&cli)?;
+            match cmd {
+                DepsCmd::Status { doc } => {
+                    let key = doc_key(&c, doc.as_deref())?;
+                    let s: DepsStatus = c.get(&format!("/documents/{}/deps", enc(&key))).await?;
+                    if s.packages.is_empty() {
+                        println!("no extra packages; builds run on {}", s.image);
+                    } else {
+                        println!("packages: {}", s.packages.join(", "));
+                        println!(
+                            "image:    {} ({})",
+                            s.image,
+                            match s.size_bytes {
+                                Some(b) => format!("built, {} MB", b / 1_048_576),
+                                None => "not built yet".into(),
+                            }
+                        );
+                    }
+                    Ok(ExitCode::SUCCESS)
+                }
+                DepsCmd::Apply { doc } => {
+                    let key = doc_key(&c, doc.as_deref())?;
+                    let end = c
+                        .stream(
+                            &format!("/documents/{}/deps/apply", enc(&key)),
+                            &serde_json::json!({}),
+                        )
+                        .await?;
+                    Ok(exit_code(end.exit_code, end.timed_out))
+                }
+            }
+        }
+        Cmd::Packages => {
+            let u: Vec<PackageUsage> = client(&cli)?.get("/packages/usage").await?;
+            if u.is_empty() {
+                println!("no document declares extra packages");
+            }
+            for p in u {
+                println!(
+                    "{:<40} {} ({})",
+                    p.package,
+                    p.documents.len(),
+                    p.documents.join(", ")
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Key { cmd } => {
+            let c = client(&cli)?;
+            match cmd {
+                KeyCmd::Add { file, agent } => {
+                    let file = match file {
+                        Some(f) => f.clone(),
+                        None => default_pubkey()?,
+                    };
+                    let line = std::fs::read_to_string(&file)
+                        .with_context(|| format!("reading {}", file.display()))?;
+                    let k: SshKey = c
+                        .send_json(
+                            Method::POST,
+                            "/keys",
+                            &AddKey {
+                                public_key: line.trim().to_string(),
+                                identity: agent.clone(),
+                            },
+                        )
+                        .await?;
+                    println!("added {} {} ({})", k.algorithm, k.fingerprint, k.comment);
+                }
+                KeyCmd::Ls => {
+                    let ks: Vec<SshKey> = c.get("/keys").await?;
+                    let ids: Vec<Identity> = c.get("/identities").await.unwrap_or_default();
+                    for k in ks {
+                        let who = ids
+                            .iter()
+                            .find(|i| i.id == k.identity)
+                            .map(|i| i.name.clone())
+                            .unwrap_or(k.identity.clone());
+                        println!(
+                            "{}  {:<12} {:<12} {}",
+                            k.fingerprint, who, k.algorithm, k.comment
+                        );
+                    }
+                }
+                KeyCmd::Rm { fingerprint } => {
+                    c.delete(&format!("/keys/{}", enc(fingerprint))).await?;
+                    println!("removed {fingerprint}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Agent { cmd } => agent(&client(&cli)?, cmd).await,
+        Cmd::Session { cmd } => session(&client(&cli)?, cmd).await,
+        Cmd::Review { cmd } => review(&client(&cli)?, cmd.as_ref().unwrap_or(&ReviewCmd::Ls)).await,
+        Cmd::Backup { cmd } => {
+            let c = client(&cli)?;
+            match cmd {
+                BackupCmd::Status => {
+                    let s: BackupStatus = c.get("/backups/status").await?;
+                    print_backup(&s);
+                    Ok(if s.warnings.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(1)
+                    })
+                }
+                BackupCmd::Run => {
+                    let end = c.stream("/backups/run", &serde_json::json!({})).await?;
+                    Ok(exit_code(end.exit_code, end.timed_out))
+                }
+                BackupCmd::Drill => {
+                    let end = c.stream("/backups/drill", &serde_json::json!({})).await?;
+                    Ok(exit_code(end.exit_code, end.timed_out))
+                }
+            }
+        }
+        Cmd::Archive { doc, undo } => {
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let d: Document = c
+                .send_json(
+                    Method::PATCH,
+                    &format!("/documents/{}", enc(&key)),
+                    &UpdateDocument {
+                        archived: Some(!undo),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!(
+                "{} {}",
+                d.slug,
+                if d.archived {
+                    "archived"
+                } else {
+                    "restored to the list"
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Rm { doc, confirm } => {
+            let c = client(&cli)?;
+            match c
+                .delete(&format!("/documents/{}?confirm={}", enc(doc), enc(confirm)))
+                .await
+            {
+                Ok(()) => println!("deleted {doc}"),
+                Err(e) if is_not_found(&e) => println!("{doc} was already gone"),
+                Err(e) => return Err(e),
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -244,6 +989,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let c = client(&cli)?;
             let h: Health = c.get("/healthz").await?;
             println!("server   {} (TeX dojo {})", c.base(), h.version);
+            let w: WhoAmI = c.get("/whoami").await?;
+            println!("you      {} ({:?})", w.name, w.kind);
             let img: ImageInfo = c.get("/image").await?;
             let state = if img.building {
                 "building".to_string()
@@ -261,9 +1008,147 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     img.class_repos.join(", ")
                 }
             );
+            if let Some(ssh) = w.ssh {
+                println!("ssh      {ssh}");
+            }
+            if let Ok(b) = c.get::<BackupStatus>("/backups/status").await {
+                println!(
+                    "backups  {}",
+                    if b.warnings.is_empty() {
+                        format!(
+                            "ok, last snapshot {}",
+                            b.last_snapshot_at.unwrap_or_else(|| "never".into())
+                        )
+                    } else {
+                        b.warnings.join("; ")
+                    }
+                );
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn print_doc(d: &Document) {
+    println!("{}  {}", d.slug, d.title);
+    println!("id        {}", d.id);
+    println!("main      {} ({})", d.main, d.engine.as_str());
+    println!(
+        "head      {}",
+        d.head.as_deref().map(short).unwrap_or("none")
+    );
+    if !d.tags.is_empty() {
+        println!("tags      {}", d.tags.join(", "));
+    }
+    println!(
+        "edited    {} by {}",
+        d.updated_at,
+        d.last_editor.clone().unwrap_or_default()
+    );
+    if let Some(b) = &d.last_build {
+        println!(
+            "build     {} at {} ({})",
+            format!("{:?}", b.status).to_lowercase(),
+            short(&b.commit),
+            b.started_at
+        );
+    }
+    if let Some(b) = &d.last_good_build {
+        println!("last good {} ({})", short(&b.commit), b.started_at);
+    }
+    if !d.packages.is_empty() {
+        println!("packages  {}", d.packages.join(", "));
+    }
+    if d.shell_escape.requested {
+        println!(
+            "shell escape requested, {}",
+            if d.shell_escape.approved {
+                "approved"
+            } else {
+                "not approved (texdojo approve)"
+            }
+        );
+    }
+    if let Some(s) = &d.ssh {
+        println!("connect   {s}");
+    }
+    if d.archived {
+        println!("archived");
+    }
+}
+
+fn print_backup(s: &BackupStatus) {
+    println!(
+        "snapshots  {}",
+        if s.snapshots_enabled {
+            s.repository.clone().unwrap_or_default()
+        } else {
+            "off".into()
+        }
+    );
+    if let Some(t) = &s.last_snapshot_at {
+        println!("last ok    {t}");
+    }
+    if let Some(r) = &s.last_run {
+        println!(
+            "last run   {} {} {}",
+            r.started_at,
+            if r.ok { "ok" } else { "FAILED" },
+            r.message.lines().last().unwrap_or("")
+        );
+    }
+    if let Some(r) = &s.last_drill {
+        println!(
+            "last drill {} {} {}",
+            r.started_at,
+            if r.ok { "ok" } else { "FAILED" },
+            r.message.lines().last().unwrap_or("")
+        );
+    }
+    if let Some(n) = &s.next_run_at {
+        println!("next       {n}");
+    }
+    if s.mirror_enabled {
+        for m in &s.mirror {
+            println!(
+                "mirror     {:<24} {}{}",
+                m.document,
+                if m.pushed == m.head {
+                    "up to date"
+                } else {
+                    "behind"
+                },
+                m.last_error
+                    .as_deref()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    for w in &s.warnings {
+        println!("warning    {w}");
+    }
+}
+
+fn default_pubkey() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("no home folder")?;
+    for name in ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"] {
+        let p = home.join(".ssh").join(name);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+    bail!("no public key in ~/.ssh; pass the file")
 }
 
 async fn login(server: &str, token: Option<String>) -> Result<ExitCode> {
@@ -277,7 +1162,7 @@ async fn login(server: &str, token: Option<String>) -> Result<ExitCode> {
         }
     };
     let c = Client::new(server, Some(token.clone()))?;
-    let _: ImageInfo = c.get("/image").await.context("checking the token")?;
+    let w: WhoAmI = c.get("/whoami").await.context("checking the token")?;
     let path = login_path().context("no config folder on this system")?;
     std::fs::create_dir_all(path.parent().unwrap())?;
     let text = toml::to_string(&Login {
@@ -290,7 +1175,12 @@ async fn login(server: &str, token: Option<String>) -> Result<ExitCode> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
-    println!("logged in to {}; saved to {}", c.base(), path.display());
+    println!(
+        "logged in to {} as {}; saved to {}",
+        c.base(),
+        w.name,
+        path.display()
+    );
     Ok(ExitCode::SUCCESS)
 }
 
@@ -316,114 +1206,243 @@ impl Doc {
         Ok(Doc { root, main })
     }
 
-    fn name(&self) -> String {
-        let folder = self
-            .root
+    fn title(&self) -> String {
+        self.root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "doc".into());
-        format!("{folder}/{}", self.main)
+            .unwrap_or_else(|| "doc".into())
     }
 }
 
-/// Finds this document's environment, creating one if there is none (or it is gone).
-async fn ensure_env(c: &Client, doc: &Doc) -> Result<Env> {
+/// Finds this folder's document, creating one if there is none (or it is gone).
+async fn ensure_doc(c: &Client, doc: &Doc) -> Result<State> {
     if let Some(state) = project::load_state(&doc.root).filter(|s| s.server == c.base()) {
-        match c.get::<Env>(&format!("/envs/{}", state.env_id)).await {
-            Ok(env) => return Ok(env),
+        match c
+            .get::<Document>(&format!("/documents/{}", state.doc_id))
+            .await
+        {
+            Ok(_) => return Ok(state),
             Err(e) if is_not_found(&e) => {
                 eprintln!(
-                    "texdojo: environment {} is gone; creating a new one",
-                    state.env_id
+                    "texdojo: document {} is gone; creating a new one",
+                    state.doc_id
                 )
             }
             Err(e) => return Err(e),
         }
     }
-    let env: Env = c
+    let d: Document = c
         .send_json(
             Method::POST,
-            "/envs",
-            &CreateEnv {
-                name: doc.name(),
-                engine: None,
+            "/documents",
+            &CreateDocument {
+                title: doc.title(),
                 main: Some(doc.main.clone()),
+                template: Some("empty".into()),
+                ..Default::default()
             },
         )
         .await?;
-    project::save_state(
-        &doc.root,
-        &State {
-            server: c.base().to_string(),
-            env_id: env.id.clone(),
-        },
-    )?;
-    eprintln!("texdojo: created environment {} for {}", env.id, doc.name());
-    Ok(env)
+    let state = State {
+        server: c.base().to_string(),
+        doc_id: d.id.clone(),
+        slug: d.slug.clone(),
+        base: d.head.clone(),
+    };
+    project::save_state(&doc.root, &state)?;
+    eprintln!(
+        "texdojo: created document {} for {}",
+        d.slug,
+        doc.root.display()
+    );
+    Ok(state)
 }
 
-/// Uploads changed files and removes files deleted locally.
-async fn sync(c: &Client, doc: &Doc, env_id: &str) -> Result<()> {
+/// Uploads changed and deleted files as one version. Refuses if the server moved on.
+async fn push(c: &Client, doc: &Doc, state: &mut State, message: Option<&str>) -> Result<()> {
     let stem = main_stem(&doc.main).to_string();
     let root = doc.root.clone();
     let local: BTreeMap<String, String> =
         tokio::task::spawn_blocking(move || project::scan(&root, &stem)).await??;
-    let remote: Manifest = c.get(&format!("/envs/{env_id}/files")).await?;
-    let stem = main_stem(&doc.main);
-
+    let remote: FileList = c.get(&format!("/documents/{}/files", state.doc_id)).await?;
+    if state.base.is_none() {
+        // A folder linked before documents had versions: it was the copy in use.
+        state.base = remote.commit.clone();
+    }
+    if state.base != remote.commit {
+        bail!(
+            "the document changed on the server (now at {}, this folder is at {}); run `texdojo pull` first",
+            remote.commit.as_deref().map(short).unwrap_or("nothing"),
+            state.base.as_deref().map(short).unwrap_or("nothing")
+        );
+    }
     let changed: Vec<String> = local
         .iter()
         .filter(|(p, h)| remote.files.get(*p) != Some(*h))
         .map(|(p, _)| p.clone())
         .collect();
+    // Delete only files that are really gone here, not ones this folder ignores.
     let gone: Vec<String> = remote
         .files
         .keys()
-        .filter(|p| !local.contains_key(*p) && !texdojo_api::is_build_artifact(p, stem))
+        .filter(|p| !local.contains_key(*p) && !always_ignored(p) && !doc.root.join(p).exists())
         .cloned()
         .collect();
-
-    if !changed.is_empty() {
-        let root = doc.root.clone();
-        let paths = changed.clone();
-        let tgz = tokio::task::spawn_blocking(move || project::tarball(&root, &paths)).await??;
-        let r: SyncResult = c.put_bytes(&format!("/envs/{env_id}/files"), tgz).await?;
-        eprintln!("texdojo: uploaded {} changed file(s)", r.written);
+    if changed.is_empty() && gone.is_empty() {
+        eprintln!(
+            "texdojo: up to date at {}",
+            state.base.as_deref().map(short).unwrap_or("-")
+        );
+        project::save_state(&doc.root, state)?;
+        return Ok(());
     }
-    if !gone.is_empty() {
-        let r: SyncResult = c
-            .send_json(
-                Method::DELETE,
-                &format!("/envs/{env_id}/files"),
-                &DeleteFiles { paths: gone },
-            )
-            .await?;
-        eprintln!("texdojo: removed {} file(s) deleted locally", r.deleted);
-    }
-    if changed.is_empty()
-        && remote
-            .files
-            .keys()
-            .all(|p| local.contains_key(p) || texdojo_api::is_build_artifact(p, stem))
+    let header = SyncHeader {
+        base: state.base.clone(),
+        delete: gone.clone(),
+        message: message.map(str::to_string),
+    };
+    let root = doc.root.clone();
+    let paths = changed.clone();
+    let tgz =
+        tokio::task::spawn_blocking(move || project::tarball(&root, &paths, &header)).await??;
+    let r: SyncResult = match c
+        .put_bytes(&format!("/documents/{}/files", state.doc_id), tgz)
+        .await
     {
-        eprintln!("texdojo: files up to date");
-    }
+        Ok(r) => r,
+        Err(e) if is_status(&e, StatusCode::CONFLICT) => {
+            return Err(e.context("the document changed on the server; run `texdojo pull` first"))
+        }
+        Err(e) => return Err(e),
+    };
+    state.base = r.commit.clone();
+    project::save_state(&doc.root, state)?;
+    eprintln!(
+        "texdojo: saved {} ({} changed, {} removed)",
+        r.commit.as_deref().map(short).unwrap_or("-"),
+        r.written,
+        r.deleted
+    );
     Ok(())
+}
+
+/// Brings server changes into the folder. Returns how many files conflicted.
+async fn pull(c: &Client, root: &Path, state: &mut State) -> Result<usize> {
+    let d: Document = c.get(&format!("/documents/{}", state.doc_id)).await?;
+    let head: FileList = c.get(&format!("/documents/{}/files", state.doc_id)).await?;
+    if head.commit == state.base {
+        eprintln!("texdojo: already up to date");
+        return Ok(0);
+    }
+    let base: FileList = match &state.base {
+        Some(b) => c
+            .get(&format!("/documents/{}/files?rev={b}", state.doc_id))
+            .await
+            .unwrap_or_default(),
+        None => FileList::default(),
+    };
+    let stem = main_stem(&d.main).to_string();
+    let r = root.to_path_buf();
+    let local: BTreeMap<String, String> =
+        tokio::task::spawn_blocking(move || project::scan(&r, &stem)).await??;
+
+    let paths: BTreeSet<&String> = base.files.keys().chain(head.files.keys()).collect();
+    let mut fetch: HashSet<String> = HashSet::new();
+    let mut remove = Vec::new();
+    let mut conflicts = Vec::new();
+    for p in paths {
+        let (b, h, l) = (base.files.get(p), head.files.get(p), local.get(p));
+        if b == h || l == h {
+            continue;
+        }
+        let untouched_here = l == b || (l.is_none() && b.is_none() && !root.join(p).exists());
+        if untouched_here {
+            match h {
+                Some(_) => {
+                    fetch.insert(p.clone());
+                }
+                None => remove.push(p.clone()),
+            }
+        } else {
+            conflicts.push(p.clone());
+        }
+    }
+    let theirs: HashSet<String> = conflicts
+        .iter()
+        .filter(|p| head.files.contains_key(*p))
+        .cloned()
+        .collect();
+    if !fetch.is_empty() || !theirs.is_empty() {
+        let tgz = c
+            .get_bytes(&format!(
+                "/documents/{}/archive?rev={}",
+                state.doc_id,
+                head.commit.clone().unwrap_or_default()
+            ))
+            .await?
+            .context("no files")?;
+        project::extract(root, &tgz, Some(&fetch))?;
+        // Conflicted files: keep yours, put the server's next to it.
+        let tmp = tempdir_in(root)?;
+        project::extract(&tmp, &tgz, Some(&theirs))?;
+        for p in &theirs {
+            let data = std::fs::read(tmp.join(p))?;
+            project::write_file(root, &format!("{p}.theirs"), &data)?;
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    for p in &remove {
+        let _ = std::fs::remove_file(root.join(p));
+    }
+    state.base = head.commit.clone();
+    project::save_state(root, state)?;
+    eprintln!(
+        "texdojo: updated to {} ({} file(s) updated, {} removed)",
+        head.commit.as_deref().map(short).unwrap_or("-"),
+        fetch.len(),
+        remove.len()
+    );
+    for p in &conflicts {
+        if theirs.contains(p) {
+            eprintln!(
+                "texdojo: conflict in {p}: kept yours, the server's version is in {p}.theirs"
+            );
+        } else {
+            eprintln!(
+                "texdojo: conflict in {p}: you changed it, the server deleted it; kept yours"
+            );
+        }
+    }
+    if !conflicts.is_empty() {
+        eprintln!("texdojo: resolve the conflicts, then `texdojo push`");
+    }
+    Ok(conflicts.len())
+}
+
+fn tempdir_in(root: &Path) -> Result<PathBuf> {
+    let p = root
+        .join(project::STATE_DIR)
+        .join(format!("pull-{}", std::process::id()));
+    std::fs::create_dir_all(&p)?;
+    Ok(p)
 }
 
 async fn build(c: &Client, args: &BuildArgs) -> Result<ExitCode> {
     let doc = Doc::resolve(&args.doc)?;
-    let env = ensure_env(c, &doc).await?;
-    sync(c, &doc, &env.id).await?;
-
-    let req = CompileRequest {
+    let mut state = ensure_doc(c, &doc).await?;
+    if args.rev.is_none() {
+        push(c, &doc, &mut state, args.message.as_deref()).await?;
+    }
+    let req = BuildRequest {
+        rev: args.rev.clone(),
         main: Some(doc.main.clone()),
         engine: args.engine.map(Engine::from),
     };
-    let end = c.stream(&format!("/envs/{}/compile", env.id), &req).await?;
-
-    if !args.no_download {
-        download_outputs(c, &doc, &env.id).await?;
+    let end = c
+        .stream(&format!("/documents/{}/builds", state.doc_id), &req)
+        .await?;
+    if !args.no_download && args.rev.is_none() {
+        download_outputs(c, &doc, &state.doc_id).await?;
     }
     let secs = end.elapsed_ms as f64 / 1000.0;
     match (end.exit_code, end.timed_out) {
@@ -439,7 +1458,7 @@ async fn build(c: &Client, args: &BuildArgs) -> Result<ExitCode> {
 
 /// Downloads `<stem>.pdf`, `.log` and `.synctex.gz` next to the main file, with
 /// container paths rewritten to local ones.
-async fn download_outputs(c: &Client, doc: &Doc, env_id: &str) -> Result<()> {
+async fn download_outputs(c: &Client, doc: &Doc, doc_id: &str) -> Result<()> {
     let stem = main_stem(&doc.main);
     let local_dir = doc
         .root
@@ -450,7 +1469,7 @@ async fn download_outputs(c: &Client, doc: &Doc, env_id: &str) -> Result<()> {
     for ext in ["pdf", "log", "synctex.gz"] {
         let name = format!("{stem}.{ext}");
         let Some(data) = c
-            .get_bytes(&format!("/envs/{env_id}/output/{name}"))
+            .get_bytes(&format!("/documents/{doc_id}/output/{name}"))
             .await?
         else {
             continue;
@@ -463,6 +1482,241 @@ async fn download_outputs(c: &Client, doc: &Doc, env_id: &str) -> Result<()> {
         project::write_atomic(&local_dir.join(&name), &data)?;
     }
     Ok(())
+}
+
+async fn ssh_config(c: &Client, doc: Option<&str>, print: bool) -> Result<ExitCode> {
+    let docs: Vec<Document> = match doc {
+        Some(d) => vec![c.get(&format!("/documents/{}", enc(d))).await?],
+        None => c.get("/documents").await?,
+    };
+    let mut entries = String::new();
+    for d in &docs {
+        let Some(line) = &d.ssh else {
+            bail!("the server has no SSH gateway configured (TEXDOJO_SSH_HOST)");
+        };
+        // `ssh -p PORT slug@host` or `ssh slug@host`
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        let port = parts
+            .iter()
+            .position(|p| *p == "-p")
+            .and_then(|i| parts.get(i + 1))
+            .copied()
+            .unwrap_or("22");
+        let target = parts.last().copied().unwrap_or("");
+        let (user, host) = target.split_once('@').unwrap_or((&d.slug, target));
+        entries.push_str(&format!(
+            "Host {}.texdojo\n    HostName {host}\n    Port {port}\n    User {user}\n\n",
+            d.slug
+        ));
+    }
+    if print {
+        print!("{entries}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let path = dirs::home_dir()
+        .context("no home folder")?
+        .join(".ssh")
+        .join("config");
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    const BEGIN: &str = "# >>> texdojo >>>";
+    const END: &str = "# <<< texdojo <<<";
+    let block = format!("{BEGIN}\n{entries}{END}\n");
+    let updated = match (existing.find(BEGIN), existing.find(END)) {
+        (Some(a), Some(b)) if b > a => {
+            let mut s = existing[..a].to_string();
+            s.push_str(&block);
+            s.push_str(existing[b + END.len()..].trim_start_matches('\n'));
+            s
+        }
+        _ => {
+            let mut s = existing.clone();
+            if !s.is_empty() && !s.ends_with("\n\n") {
+                s.push('\n');
+            }
+            s.push_str(&block);
+            s
+        }
+    };
+    std::fs::write(&path, updated)?;
+    println!(
+        "wrote {} host entr{} to {} (e.g. `ssh {}.texdojo`)",
+        docs.len(),
+        if docs.len() == 1 { "y" } else { "ies" },
+        path.display(),
+        docs.first().map(|d| d.slug.as_str()).unwrap_or("doc")
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn agent(c: &Client, cmd: &AgentCmd) -> Result<ExitCode> {
+    match cmd {
+        AgentCmd::Add { name, docs, key } => {
+            let ssh_key = match key {
+                Some(k) => Some(std::fs::read_to_string(k)?.trim().to_string()),
+                None => None,
+            };
+            let r: IdentityCreated = c
+                .send_json(
+                    Method::POST,
+                    "/identities",
+                    &CreateIdentity {
+                        name: name.clone(),
+                        documents: docs.clone(),
+                        ssh_key,
+                    },
+                )
+                .await?;
+            println!("agent {} can open: {}", r.identity.name, docs.join(", "));
+            println!("token (shown once): {}", r.token);
+        }
+        AgentCmd::Ls => {
+            let ids: Vec<Identity> = c.get("/identities").await?;
+            for i in ids {
+                println!(
+                    "{:<16} {:<6} docs: {:<30} keys: {}",
+                    i.name,
+                    format!("{:?}", i.kind).to_lowercase(),
+                    i.documents.join(","),
+                    i.keys.len()
+                );
+            }
+        }
+        AgentCmd::Scope { name, docs } => {
+            let i: Identity = c
+                .send_json(
+                    Method::PATCH,
+                    &format!("/identities/{}", enc(name)),
+                    &UpdateIdentity {
+                        documents: Some(docs.clone()),
+                    },
+                )
+                .await?;
+            println!("{} can open: {}", i.name, i.documents.join(", "));
+        }
+        AgentCmd::Token { name } => {
+            let r: IdentityCreated = c
+                .post_empty(&format!("/identities/{}/token", enc(name)))
+                .await?;
+            println!(
+                "new token for {} (shown once): {}",
+                r.identity.name, r.token
+            );
+        }
+        AgentCmd::Rm { name } => {
+            c.delete(&format!("/identities/{}", enc(name))).await?;
+            println!("removed {name}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_session(s: &Session) {
+    println!(
+        "{}  {:<20} {:<12} {:<8} started {}{}",
+        s.id,
+        s.slug,
+        s.identity,
+        format!("{:?}", s.status).to_lowercase(),
+        &s.started_at[..s.started_at.len().min(16)],
+        s.note
+            .as_deref()
+            .map(|n| format!("  ({n})"))
+            .unwrap_or_default()
+    );
+}
+
+async fn session(c: &Client, cmd: &SessionCmd) -> Result<ExitCode> {
+    match cmd {
+        SessionCmd::Ls { all } => {
+            let path = if *all {
+                "/sessions".to_string()
+            } else {
+                "/sessions?status=active,review".to_string()
+            };
+            let ss: Vec<Session> = c.get(&path).await?;
+            if ss.is_empty() {
+                println!("no sessions");
+            }
+            for s in &ss {
+                print_session(s);
+            }
+        }
+        SessionCmd::Open { doc } => {
+            let key = doc_key(c, doc.as_deref())?;
+            let s: Session = c
+                .post_empty(&format!("/documents/{}/sessions", enc(&key)))
+                .await?;
+            print_session(&s);
+        }
+        SessionCmd::Save { id, message } => {
+            let r: SaveResult = c
+                .send_json(
+                    Method::POST,
+                    &format!("/sessions/{}/save", enc(id)),
+                    &serde_json::json!({ "message": message }),
+                )
+                .await?;
+            println!(
+                "{} {}",
+                if r.committed { "saved" } else { "unchanged at" },
+                r.commit.as_deref().map(short).unwrap_or("-")
+            );
+        }
+        SessionCmd::Exec { id, cmd } => {
+            let end = c
+                .stream(
+                    &format!("/sessions/{}/exec", enc(id)),
+                    &ExecRequest { cmd: cmd.clone() },
+                )
+                .await?;
+            return Ok(exit_code(end.exit_code, end.timed_out));
+        }
+        SessionCmd::End { id } => {
+            let r: EndResult = c.post_empty(&format!("/sessions/{}/end", enc(id))).await?;
+            println!("{}: {}", r.session.id, r.outcome);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn review(c: &Client, cmd: &ReviewCmd) -> Result<ExitCode> {
+    match cmd {
+        ReviewCmd::Ls => {
+            let ss: Vec<Session> = c.get("/sessions?status=review").await?;
+            if ss.is_empty() {
+                println!("nothing waits for review");
+            }
+            for s in &ss {
+                print_session(s);
+            }
+        }
+        ReviewCmd::Diff { id } => {
+            let s: Session = c.get(&format!("/sessions/{}", enc(id))).await?;
+            let text = c
+                .get_text(&format!(
+                    "/documents/{}/diff?from={}&to={}",
+                    s.document,
+                    enc(&s.base),
+                    enc(&s.branch)
+                ))
+                .await?;
+            print!("{text}");
+        }
+        ReviewCmd::Merge { id } => {
+            let r: EndResult = c
+                .post_empty(&format!("/sessions/{}/merge", enc(id)))
+                .await?;
+            println!("{}: {}", r.session.id, r.outcome);
+        }
+        ReviewCmd::Discard { id } => {
+            let r: EndResult = c
+                .post_empty(&format!("/sessions/{}/discard", enc(id)))
+                .await?;
+            println!("{}: {}", r.session.id, r.outcome);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn exit_code(code: Option<i64>, timed_out: bool) -> ExitCode {

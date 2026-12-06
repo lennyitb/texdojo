@@ -1,0 +1,958 @@
+//! Agent sessions: a long-lived, locked-down container per (document, identity) with a
+//! writable copy of the document on its own branch. Work is committed every few
+//! minutes while files change, on `texdojo save`, and when the session ends; then the
+//! branch fast-forwards into the main line if nothing else changed, or waits for review.
+//!
+//! The server never reads the agent's folder directly: it asks Docker for a tar of
+//! `/work` inside the container, so a symlink there cannot point the server elsewhere.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use axum::http::StatusCode;
+use git2::Oid;
+use texdojo_api::{always_ignored, safe_rel_path, Session, SessionStatus};
+use texdojo_runner::{Mount, RunSpec, LABEL_SESSION, WORKDIR};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing::{info, warn};
+
+use crate::api::{ApiResult, AppError};
+use crate::auth::Caller;
+use crate::db::{self, DocRow, SessionRow};
+use crate::docs::{self, with_repo};
+use crate::gitrepo::{self, NewFile, MAIN, SESSION_PREFIX};
+use crate::manifest::{self, Manifest};
+use crate::{layers, SharedState};
+
+/// Largest working copy a save reads.
+const MAX_WORK_BYTES: usize = 1024 * 1024 * 1024;
+/// Largest single file committed from a session.
+const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Where the control socket's folder is mounted in the container.
+const CTL_DIR: &str = "/run/texdojo";
+
+/// The in-container `texdojo` helper. Perl, because every TeX Live image has it.
+const HELPER: &str = r#"#!/usr/bin/perl
+# texdojo: talks to the TeX dojo server from inside a session.
+use strict; use warnings; use IO::Socket::UNIX;
+my $sock = IO::Socket::UNIX->new(Type => SOCK_STREAM(), Peer => '/run/texdojo/ctl.sock')
+  or die "texdojo: the session's control socket is not reachable: $!\n";
+my @args = @ARGV ? @ARGV : ('help');
+for (@args) { die "texdojo: arguments cannot contain newlines\n" if /[\n\x1f]/; }
+print $sock join("\x1f", @args), "\n";
+my $code = 0;
+while (my $line = <$sock>) {
+  if ($line =~ /^\x1eexit:(\d+)$/) { $code = $1; last; }
+  print $line;
+}
+exit $code;
+"#;
+
+/// A running session's in-memory state.
+pub struct Live {
+    pub doc_id: String,
+    connections: AtomicUsize,
+    last_active: Mutex<Instant>,
+    /// Serializes saves and the end of the session.
+    pub lock: tokio::sync::Mutex<()>,
+    listener: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Live {
+    pub fn touch(&self) {
+        *self.last_active.lock().unwrap() = Instant::now();
+    }
+    fn idle_for(&self) -> Duration {
+        self.last_active.lock().unwrap().elapsed()
+    }
+}
+
+#[derive(Default)]
+pub struct Registry {
+    live: Mutex<HashMap<String, Arc<Live>>>,
+}
+
+impl Registry {
+    pub fn get(&self, id: &str) -> Option<Arc<Live>> {
+        self.live.lock().unwrap().get(id).cloned()
+    }
+    fn insert(&self, id: &str, live: Arc<Live>) {
+        self.live.lock().unwrap().insert(id.to_string(), live);
+    }
+    fn remove(&self, id: &str) -> Option<Arc<Live>> {
+        self.live.lock().unwrap().remove(id)
+    }
+}
+
+/// Counts an open SSH connection until dropped; sessions with connections never idle out.
+pub struct Connection(Arc<Live>);
+
+impl Connection {
+    pub fn new(live: Arc<Live>) -> Connection {
+        live.connections.fetch_add(1, Ordering::SeqCst);
+        live.touch();
+        Connection(live)
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+        self.0.touch();
+    }
+}
+
+pub fn branch_ref(id: &str) -> String {
+    format!("{SESSION_PREFIX}{id}")
+}
+
+fn session_dir(state: &SharedState, doc: &str, sid: &str) -> std::path::PathBuf {
+    state.cfg.doc_dir(doc).join("sessions").join(sid)
+}
+
+pub async fn to_api(state: &SharedState, s: &SessionRow) -> Session {
+    let (slug, identity) = (
+        db::get_document(&state.db, &s.document_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|d| d.slug)
+            .unwrap_or_default(),
+        db::get_identity(&state.db, &s.identity_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|i| i.name)
+            .unwrap_or_else(|| s.identity_id.clone()),
+    );
+    Session {
+        id: s.id.clone(),
+        document: s.document_id.clone(),
+        slug,
+        identity,
+        branch: s.branch.clone(),
+        base: s.base.clone(),
+        last_commit: s.last_commit.clone(),
+        status: s.status(),
+        started_at: s.started_at.clone(),
+        last_active_at: s.last_active_at.clone(),
+        ended_at: s.ended_at.clone(),
+        note: s.note.clone(),
+    }
+}
+
+/// Writes the in-container helper where session containers mount it from.
+fn install_helper(state: &SharedState) -> Result<()> {
+    let dir = state.cfg.data_dir.join(".texdojo").join("bin");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("texdojo");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(HELPER) {
+        std::fs::write(&path, HELPER)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// The caller's active session on `doc`, or a new one.
+pub async fn open(state: &SharedState, caller: &Caller, doc: &DocRow) -> ApiResult<SessionRow> {
+    if let Some(s) = db::active_session_for(&state.db, &doc.id, &caller.id).await? {
+        if let Some(live) = state.sessions.get(&s.id) {
+            live.touch();
+            return Ok(s);
+        }
+    }
+    if db::count_active_sessions(&state.db).await? as usize >= state.cfg.max_sessions {
+        return Err(AppError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the server already runs {} sessions (TEXDOJO_MAX_SESSIONS); end one first",
+                state.cfg.max_sessions
+            ),
+        ));
+    }
+    crate::api::require_image(state).await?;
+    let sid = db::new_id()[..12].to_string();
+    let branch = format!("session/{sid}");
+    let bref = branch_ref(&sid);
+    let (base, raw) = with_repo(state, &doc.id, move |repo| {
+        let head = gitrepo::head(repo)?.context("the document has no commits")?;
+        gitrepo::set_ref(repo, &bref, None, head, "session start")?;
+        Ok((head, gitrepo::read_file(repo, head, manifest::FILE)?))
+    })
+    .await?;
+    let manifest = Manifest::from_file(raw.as_deref()).unwrap_or_default();
+    let image = layers::image_for(
+        state,
+        &manifest,
+        |l| info!(target: "texdojo::layers", "{}", l.trim_end()),
+    )
+    .await?;
+
+    let dir = session_dir(state, &doc.id, &sid);
+    let own = docs::owner_ids(state);
+    let work = dir.join("work");
+    with_repo(state, &doc.id, move |repo| {
+        gitrepo::export(repo, base, &work, own)
+    })
+    .await?;
+    std::fs::create_dir_all(dir.join("ctl"))?;
+
+    let now = db::now();
+    let row = SessionRow {
+        id: sid.clone(),
+        document_id: doc.id.clone(),
+        identity_id: caller.id.clone(),
+        branch,
+        base: base.to_string(),
+        last_commit: Some(base.to_string()),
+        container_id: None,
+        image: Some(image.clone()),
+        status: SessionStatus::Active.as_str().into(),
+        started_at: now.clone(),
+        last_active_at: now,
+        ended_at: None,
+        note: None,
+    };
+    db::insert_session(&state.db, &row).await?;
+    if let Err(e) = start(state, &row, &image).await {
+        let _ = db::session_end(
+            &state.db,
+            &sid,
+            SessionStatus::Closed,
+            &format!("failed to start: {e:#}"),
+        )
+        .await;
+        return Err(e.into());
+    }
+    info!(session = %sid, doc = %doc.slug, identity = %caller.name, "session started");
+    Ok(db::get_session(&state.db, &sid).await?.unwrap_or(row))
+}
+
+/// Starts (or restarts) a session's container and control socket.
+async fn start(state: &SharedState, s: &SessionRow, image: &str) -> Result<()> {
+    install_helper(state)?;
+    let dir = session_dir(state, &s.document_id, &s.id);
+    let live = state.sessions.get(&s.id).unwrap_or_else(|| {
+        Arc::new(Live {
+            doc_id: s.document_id.clone(),
+            connections: AtomicUsize::new(0),
+            last_active: Mutex::new(Instant::now()),
+            lock: tokio::sync::Mutex::new(()),
+            listener: Mutex::new(None),
+        })
+    });
+    state.sessions.insert(&s.id, live.clone());
+
+    let sock = dir.join("ctl").join("ctl.sock");
+    let _ = std::fs::remove_file(&sock);
+    let listener = tokio::net::UnixListener::bind(&sock)
+        .with_context(|| format!("binding {}", sock.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o666))?;
+    }
+    let st = state.clone();
+    let sid = s.id.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((conn, _)) = listener.accept().await else {
+                break;
+            };
+            let st = st.clone();
+            let sid = sid.clone();
+            tokio::spawn(async move {
+                if let Err(e) = control(st, sid, conn).await {
+                    warn!("session control connection: {e:#}");
+                }
+            });
+        }
+    });
+    if let Some(old) = live.listener.lock().unwrap().replace(handle) {
+        old.abort();
+    }
+
+    if let Some(old) = &s.container_id {
+        let _ = texdojo_runner::remove_container(&state.docker, old).await;
+    }
+    let name = format!("texdojo-session-{}", s.id);
+    let _ = texdojo_runner::remove_container(&state.docker, &name).await;
+    let rel = format!("documents/{}/sessions/{}", s.document_id, s.id);
+    let mut spec = RunSpec::tex(
+        image,
+        &state.cfg.run_user,
+        state.cfg.session_limits.clone(),
+        vec![
+            Mount::rw(state.cfg.host_path(&format!("{rel}/work")), WORKDIR),
+            Mount::ro(state.cfg.host_path(&format!("{rel}/ctl")), CTL_DIR),
+            Mount::ro(
+                state.cfg.host_path(".texdojo/bin/texdojo"),
+                "/usr/local/bin/texdojo",
+            ),
+        ],
+        vec!["sleep".into(), "infinity".into()],
+    );
+    spec.label = LABEL_SESSION.into();
+    spec.labels = vec![("texdojo.session".into(), s.id.clone())];
+    spec.env = vec![
+        format!("TEXDOJO_SESSION={}", s.id),
+        format!("TEXDOJO_BRANCH={}", s.branch),
+    ];
+    let id = texdojo_runner::start_detached(&state.docker, &spec, Some(&name)).await?;
+    db::session_container(&state.db, &s.id, &id, image).await?;
+    live.touch();
+    Ok(())
+}
+
+/// Brings sessions that were active when the server stopped back up.
+pub async fn recover(state: &SharedState) {
+    let rows = match db::list_sessions(&state.db, None, &[SessionStatus::Active]).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("listing sessions: {e:#}");
+            return;
+        }
+    };
+    for s in rows {
+        let work = session_dir(state, &s.document_id, &s.id).join("work");
+        if !work.exists() {
+            let _ =
+                db::session_end(&state.db, &s.id, SessionStatus::Closed, "working copy lost").await;
+            continue;
+        }
+        let image = s
+            .image
+            .clone()
+            .unwrap_or_else(|| state.cfg.tex_image.clone());
+        // The working copy is on disk, so a fresh container picks up where the old one stopped.
+        match start(state, &s, &image).await {
+            Ok(()) => info!(session = %s.id, "session resumed"),
+            Err(e) => warn!(session = %s.id, "could not resume session: {e:#}"),
+        }
+    }
+}
+
+/// The active session `sid`, checked against the caller.
+pub async fn load_active(
+    state: &SharedState,
+    caller: &Caller,
+    sid: &str,
+) -> ApiResult<(SessionRow, Arc<Live>)> {
+    let s = load(state, caller, sid).await?;
+    if s.status() != SessionStatus::Active {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "this session has ended",
+        ));
+    }
+    let live = state
+        .sessions
+        .get(sid)
+        .ok_or_else(|| AppError::new(StatusCode::CONFLICT, "this session is not running"))?;
+    live.touch();
+    let _ = db::session_touch(&state.db, sid).await;
+    Ok((s, live))
+}
+
+pub async fn load(state: &SharedState, caller: &Caller, sid: &str) -> ApiResult<SessionRow> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such session"))?;
+    if !caller.is_owner() && s.identity_id != caller.id {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "no such session"));
+    }
+    Ok(s)
+}
+
+/// The working copy's files, read from the container as a tar.
+async fn read_work(state: &SharedState, s: &SessionRow, main: &str) -> Result<Vec<NewFile>> {
+    let container = s
+        .container_id
+        .clone()
+        .context("the session has no container")?;
+    let tar =
+        texdojo_runner::download_tar(&state.docker, &container, WORKDIR, MAX_WORK_BYTES).await?;
+    let stem = texdojo_api::main_stem(main).to_string();
+    tokio::task::spawn_blocking(move || files_from_tar(&tar, &stem)).await?
+}
+
+/// Source files from a tar of `/work` (entries are prefixed with `work/`). Skips hidden
+/// files, build output, ignored paths and anything that is not a regular file.
+pub fn files_from_tar(tar: &[u8], main_stem: &str) -> Result<Vec<NewFile>> {
+    let mut archive = tar::Archive::new(tar);
+    let mut raw: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    let mut ignores: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let Some((_, rel)) = path.split_once('/') else {
+            continue;
+        };
+        let Some(rel_path) = safe_rel_path(rel) else {
+            continue;
+        };
+        let rel = texdojo_api::wire_path(&rel_path);
+        let size = entry.header().size().unwrap_or(0);
+        if rel == ".gitignore" || rel == ".texdojoignore" {
+            let mut d = Vec::new();
+            entry.read_to_end(&mut d)?;
+            ignores.push((rel, d));
+            continue;
+        }
+        if always_ignored(&rel)
+            || texdojo_api::is_build_artifact(&rel, main_stem)
+            || size > MAX_FILE_BYTES
+        {
+            continue;
+        }
+        let exec = entry
+            .header()
+            .mode()
+            .map(|m| m & 0o111 != 0)
+            .unwrap_or(false);
+        let mut d = Vec::new();
+        entry.read_to_end(&mut d)?;
+        raw.push((rel, d, exec));
+    }
+    let mut gi = ignore::gitignore::GitignoreBuilder::new("/work");
+    for (_, data) in &ignores {
+        for line in String::from_utf8_lossy(data).lines() {
+            let _ = gi.add_line(None, line);
+        }
+    }
+    let gi = gi.build()?;
+    Ok(raw
+        .into_iter()
+        .filter(|(rel, _, _)| {
+            !gi.matched_path_or_any_parents(std::path::Path::new("/work").join(rel), false)
+                .is_ignore()
+        })
+        .map(|(path, data, executable)| NewFile {
+            path,
+            data,
+            executable,
+        })
+        .collect())
+}
+
+/// Commits the working copy to the session branch if it changed. Returns the branch tip.
+pub async fn save(
+    state: &SharedState,
+    s: &SessionRow,
+    message: Option<&str>,
+) -> Result<(Oid, bool)> {
+    let doc = db::get_document(&state.db, &s.document_id)
+        .await?
+        .context("document gone")?;
+    let files = read_work(state, s, &doc.main).await?;
+    let identity = db::get_identity(&state.db, &s.identity_id)
+        .await?
+        .context("identity gone")?;
+    let caller = Caller::from_row(&identity);
+    let author = caller.author(state, Some(&s.id));
+    let bref = branch_ref(&s.id);
+    let msg = message
+        .map(str::to_string)
+        .unwrap_or_else(|| "Session save".into());
+    let (tip, committed) = with_repo(state, &doc.id, move |repo| {
+        let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+        let tree = gitrepo::tree_from_files(repo, &files)?;
+        if gitrepo::tree_of(repo, tip)? == tree {
+            return Ok((tip, false));
+        }
+        Ok((
+            gitrepo::commit(repo, &bref, Some(tip), &[tip], tree, &author, &msg)?,
+            true,
+        ))
+    })
+    .await?;
+    if committed {
+        db::session_commit(&state.db, &s.id, &tip.to_string()).await?;
+    }
+    Ok((tip, committed))
+}
+
+/// Ends a session: saves, merges or flags the branch, and removes the container.
+pub async fn end(state: &SharedState, sid: &str) -> Result<(SessionRow, String)> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    let live = state.sessions.get(sid);
+    let _guard = match &live {
+        Some(l) => Some(l.lock.lock().await),
+        None => None,
+    };
+    if s.status() != SessionStatus::Active {
+        return Ok((s, "the session had already ended".into()));
+    }
+    let save_err = if s.container_id.is_some() {
+        save(state, &s, Some("Session end")).await.err()
+    } else {
+        None
+    };
+    if let Some(e) = &save_err {
+        warn!(session = sid, "final save failed: {e:#}");
+    }
+    let (status, note) = merge_back(state, &s).await?;
+    let note = match save_err {
+        Some(e) => format!("{note} (final save failed: {e:#})"),
+        None => note,
+    };
+    if let Some(c) = &s.container_id {
+        let _ = texdojo_runner::remove_container(&state.docker, c).await;
+    }
+    if let Some(l) = state.sessions.remove(sid) {
+        if let Some(h) = l.listener.lock().unwrap().take() {
+            h.abort();
+        }
+    }
+    db::session_end(&state.db, sid, status, &note).await?;
+    let dir = session_dir(state, &s.document_id, sid);
+    let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir)).await;
+    info!(session = sid, "session ended: {note}");
+    let row = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    Ok((row, note))
+}
+
+/// Fast-forwards the main line to the session branch when the main line has not moved.
+async fn merge_back(state: &SharedState, s: &SessionRow) -> Result<(SessionStatus, String)> {
+    let lock = state.doc_lock(&s.document_id);
+    let _g = lock.lock().await;
+    let bref = branch_ref(&s.id);
+    let base = Oid::from_str(&s.base)?;
+    let r = with_repo(
+        state,
+        &s.document_id,
+        move |repo| -> Result<(SessionStatus, String, Option<Oid>)> {
+            let Some(tip) = gitrepo::ref_tip(repo, &bref)? else {
+                return Ok((SessionStatus::Closed, "the branch was gone".into(), None));
+            };
+            if tip == base {
+                gitrepo::delete_ref(repo, &bref)?;
+                return Ok((SessionStatus::Closed, "no changes".into(), None));
+            }
+            let head = gitrepo::head(repo)?.context("no main line")?;
+            if head == base || gitrepo::is_ancestor(repo, head, tip)? {
+                gitrepo::set_ref(repo, MAIN, Some(head), tip, "merge session")?;
+                gitrepo::delete_ref(repo, &bref)?;
+                return Ok((
+                    SessionStatus::Merged,
+                    format!("merged into main at {}", docs::short(&tip.to_string())),
+                    Some(tip),
+                ));
+            }
+            Ok((
+                SessionStatus::Review,
+                "the main line changed during the session; the branch waits for review".into(),
+                None,
+            ))
+        },
+    )
+    .await?;
+    if let Some(tip) = r.2 {
+        let who = db::get_identity(&state.db, &s.identity_id)
+            .await?
+            .map(|i| i.name)
+            .unwrap_or_default();
+        docs::after_commit(state, &s.document_id, tip, &who).await?;
+    }
+    Ok((r.0, r.1))
+}
+
+/// Owner review: merges a flagged branch into the main line (three-way), or reports conflicts.
+pub async fn merge_review(
+    state: &SharedState,
+    caller: &Caller,
+    sid: &str,
+) -> ApiResult<(SessionRow, String)> {
+    caller.require_owner()?;
+    let s = load(state, caller, sid).await?;
+    if s.status() != SessionStatus::Review {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "only sessions waiting for review can be merged",
+        ));
+    }
+    let lock = state.doc_lock(&s.document_id);
+    let _g = lock.lock().await;
+    let bref = branch_ref(&s.id);
+    let author = caller.author(state, None);
+    let agent = db::get_identity(&state.db, &s.identity_id)
+        .await?
+        .map(|i| i.name)
+        .unwrap_or_default();
+    let msg = format!("Merge session {} by {agent}", s.id);
+    let r = with_repo(
+        state,
+        &s.document_id,
+        move |repo| -> Result<std::result::Result<Oid, Vec<String>>> {
+            let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+            let head = gitrepo::head(repo)?.context("no main line")?;
+            if gitrepo::is_ancestor(repo, head, tip)? {
+                gitrepo::set_ref(repo, MAIN, Some(head), tip, "merge session")?;
+                gitrepo::delete_ref(repo, &bref)?;
+                return Ok(Ok(tip));
+            }
+            match gitrepo::merge_trees(repo, head, tip)? {
+                Ok(tree) => {
+                    let c =
+                        gitrepo::commit(repo, MAIN, Some(head), &[head, tip], tree, &author, &msg)?;
+                    gitrepo::delete_ref(repo, &bref)?;
+                    Ok(Ok(c))
+                }
+                Err(paths) => Ok(Err(paths)),
+            }
+        },
+    )
+    .await?;
+    match r {
+        Ok(c) => {
+            docs::after_commit(state, &s.document_id, c, &caller.name).await?;
+            let note = format!("merged into main at {}", docs::short(&c.to_string()));
+            db::session_end(&state.db, sid, SessionStatus::Merged, &note).await?;
+            Ok((db::get_session(&state.db, sid).await?.unwrap_or(s), note))
+        }
+        Err(paths) => Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "the branch conflicts with the main line in: {}. Fetch both with `texdojo diff main {}` and fix it by hand",
+                paths.join(", "),
+                s.branch
+            ),
+        )),
+    }
+}
+
+/// Owner review: drops a flagged branch.
+pub async fn discard(state: &SharedState, caller: &Caller, sid: &str) -> ApiResult<SessionRow> {
+    caller.require_owner()?;
+    let s = load(state, caller, sid).await?;
+    if s.status() != SessionStatus::Review {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "only sessions waiting for review can be discarded",
+        ));
+    }
+    let bref = branch_ref(&s.id);
+    with_repo(state, &s.document_id, move |repo| {
+        gitrepo::delete_ref(repo, &bref)
+    })
+    .await?;
+    db::session_end(
+        &state.db,
+        sid,
+        SessionStatus::Closed,
+        "discarded after review",
+    )
+    .await?;
+    Ok(db::get_session(&state.db, sid).await?.unwrap_or(s))
+}
+
+/// Rebuilds the session's package layer from its working copy's `texdojo.toml` and
+/// restarts the container on it.
+pub async fn deps_apply(
+    state: &SharedState,
+    sid: &str,
+    mut on_line: impl FnMut(&str) + Send,
+) -> Result<String> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    save(state, &s, Some("Update texdojo.toml")).await?;
+    let bref = branch_ref(sid);
+    let raw = with_repo(state, &s.document_id, move |repo| {
+        let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+        gitrepo::read_file(repo, tip, manifest::FILE)
+    })
+    .await?;
+    let manifest = Manifest::from_file(raw.as_deref())?;
+    let image = layers::image_for(state, &manifest, |l| on_line(l)).await?;
+    Ok(image)
+}
+
+/// Restarts a session's container on `image` (after `deps apply`). Boxed, because
+/// `start` spawns the control handler that calls this.
+pub fn restart_on(
+    state: SharedState,
+    sid: String,
+    image: String,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
+    Box::pin(async move {
+        let s = db::get_session(&state.db, &sid)
+            .await?
+            .context("no such session")?;
+        start(&state, &s, &image).await
+    })
+}
+
+/// One command from the in-container helper.
+async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) -> Result<()> {
+    let (r, mut w) = conn.into_split();
+    let mut line = String::new();
+    BufReader::new(r).read_line(&mut line).await?;
+    let args: Vec<String> = line
+        .trim_end_matches('\n')
+        .split('\x1f')
+        .map(String::from)
+        .collect();
+    let live = state.sessions.get(&sid).context("session not running")?;
+    live.touch();
+    let _ = db::session_touch(&state.db, &sid).await;
+    let mut out = String::new();
+    let mut code = 0;
+    let mut restart: Option<String> = None;
+    let mut end_after = false;
+    match args.first().map(String::as_str).unwrap_or("help") {
+        "save" => {
+            let msg = match (args.get(1).map(String::as_str), args.get(2)) {
+                (Some("-m"), Some(m)) => Some(m.clone()),
+                _ => None,
+            };
+            let s = db::get_session(&state.db, &sid)
+                .await?
+                .context("no such session")?;
+            let _g = live.lock.lock().await;
+            match save(&state, &s, msg.as_deref()).await {
+                Ok((tip, true)) => out.push_str(&format!(
+                    "saved {} on {}\n",
+                    docs::short(&tip.to_string()),
+                    s.branch
+                )),
+                Ok((_, false)) => out.push_str("nothing changed since the last save\n"),
+                Err(e) => {
+                    out.push_str(&format!("texdojo: save failed: {e:#}\n"));
+                    code = 1;
+                }
+            }
+        }
+        "status" => {
+            let s = db::get_session(&state.db, &sid)
+                .await?
+                .context("no such session")?;
+            let doc = db::get_document(&state.db, &s.document_id)
+                .await?
+                .context("document gone")?;
+            out.push_str(&format!(
+                "session {} on {} (branch {})\nstarted from {}; last save {}\n",
+                s.id,
+                doc.slug,
+                s.branch,
+                docs::short(&s.base),
+                s.last_commit.as_deref().map(docs::short).unwrap_or("none")
+            ));
+            if doc.head.as_deref() != Some(s.base.as_str()) {
+                out.push_str("the main line has changed since this session started; ending it will flag the branch for review\n");
+            } else {
+                out.push_str("ending the session merges the branch into the main line\n");
+            }
+        }
+        "deps" if args.get(1).map(String::as_str) == Some("apply") => {
+            let _g = live.lock.lock().await;
+            let mut log = String::new();
+            match deps_apply(&state, &sid, |l| log.push_str(l)).await {
+                Ok(image) => {
+                    out.push_str(&log);
+                    out.push_str(
+                        "the session restarts on the new image in a few seconds; reconnect then\n",
+                    );
+                    restart = Some(image);
+                }
+                Err(e) => {
+                    out.push_str(&log);
+                    out.push_str(&format!("texdojo: {e:#}\n"));
+                    code = 1;
+                }
+            }
+        }
+        "end" => {
+            out.push_str(
+                "ending the session: saving, then merging or flagging the branch for review\n",
+            );
+            end_after = true;
+        }
+        _ => {
+            out.push_str(
+                "texdojo commands in a session:\n  \
+                 texdojo save [-m message]   commit the working copy to the session branch\n  \
+                 texdojo status              show the session and whether the main line moved\n  \
+                 texdojo deps apply          rebuild packages from texdojo.toml and restart\n  \
+                 texdojo end                 end the session and merge (or flag) the branch\n\
+                 Compile with: latexmk -lualatex main.tex\n",
+            );
+        }
+    }
+    out.push_str(&format!("\x1eexit:{code}\n"));
+    let _ = w.write_all(out.as_bytes()).await;
+    let _ = w.shutdown().await;
+    drop(w);
+    if let Some(image) = restart {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Err(e) = restart_on(st, sid.clone(), image).await {
+                warn!(session = %sid, "restart after deps apply failed: {e:#}");
+            }
+        });
+    } else if end_after {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Err(e) = end(&st, &sid).await {
+                warn!(session = %sid, "ending session failed: {e:#}");
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Saves active sessions on a timer and ends idle ones.
+pub async fn housekeeping(state: SharedState) {
+    let mut last_save = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let save_now = last_save.elapsed() >= state.cfg.session_save_every;
+        if save_now {
+            last_save = Instant::now();
+        }
+        let rows = match db::list_sessions(&state.db, None, &[SessionStatus::Active]).await {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for s in rows {
+            let Some(live) = state.sessions.get(&s.id) else {
+                continue;
+            };
+            if live.connections.load(Ordering::SeqCst) == 0
+                && live.idle_for() >= state.cfg.session_idle
+            {
+                if let Err(e) = end(&state, &s.id).await {
+                    warn!(session = %s.id, "ending idle session failed: {e:#}");
+                }
+                continue;
+            }
+            if let Some(c) = &s.container_id {
+                if !texdojo_runner::is_running(&state.docker, c).await {
+                    let image = s
+                        .image
+                        .clone()
+                        .unwrap_or_else(|| state.cfg.tex_image.clone());
+                    warn!(session = %s.id, "session container stopped; restarting it");
+                    let _ = start(&state, &s, &image).await;
+                    continue;
+                }
+            }
+            if save_now {
+                let _g = live.lock.lock().await;
+                match save(&state, &s, Some("Autosave")).await {
+                    Ok((tip, true)) => {
+                        info!(session = %s.id, "autosaved {}", docs::short(&tip.to_string()))
+                    }
+                    Ok(_) => {}
+                    Err(e) => warn!(session = %s.id, "autosave failed: {e:#}"),
+                }
+            }
+        }
+    }
+}
+
+/// Re-packs an uploaded tar.gz for `/work`: regular files only, safe paths, owned by the
+/// session user.
+pub fn repack_upload(body: &[u8], uid: u64, gid: u64) -> Result<(Vec<u8>, usize)> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(body));
+    let mut b = tar::Builder::new(Vec::new());
+    let mut n = 0;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().into_owned();
+        if entry.header().entry_type().is_dir() {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            bail!("{path}: only regular files can be uploaded");
+        }
+        let Some(rel) = safe_rel_path(&path) else {
+            bail!("{path}: invalid path");
+        };
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_uid(uid);
+        h.set_gid(gid);
+        h.set_mtime(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        );
+        h.set_entry_type(tar::EntryType::Regular);
+        b.append_data(&mut h, rel, &data[..])?;
+        n += 1;
+    }
+    Ok((b.into_inner()?, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (p, d) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(d.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            b.append_data(&mut h, p, *d).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn work_tar_filtering() {
+        let t = tar_of(&[
+            ("work/main.tex", b"x"),
+            ("work/main.pdf", b"pdf"),
+            ("work/main.aux", b"aux"),
+            ("work/.hidden", b"h"),
+            ("work/figs/a.pdf", b"fig"),
+            ("work/notes.txt", b"n"),
+            ("work/.gitignore", b"notes.txt\n"),
+            ("work/__pycache__/x.pyc", b"c"),
+        ]);
+        let files = files_from_tar(&t, "main").unwrap();
+        let names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, ["main.tex", "figs/a.pdf"]);
+    }
+
+    #[test]
+    fn repack_rejects_traversal() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut b = tar::Builder::new(&mut gz);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.as_gnu_mut().unwrap().name[..9].copy_from_slice(b"../escape");
+            h.set_cksum();
+            b.append(&h, &b"x"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let body = gz.finish().unwrap();
+        assert!(repack_upload(&body, 1000, 1000).is_err());
+    }
+}

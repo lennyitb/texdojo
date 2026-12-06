@@ -35,9 +35,49 @@ pub struct Config {
     pub limits: Limits,
     pub max_concurrent: usize,
     pub max_upload_bytes: usize,
-    /// Programs `POST /envs/{id}/exec` may run.
+    /// Programs `POST /documents/{id}/exec` may run.
     pub exec_allow: Vec<String>,
+    /// Name and email on the owner's commits.
+    pub owner_name: String,
+    pub owner_email: String,
+    /// PDFs kept besides tagged versions.
+    pub pdf_keep: usize,
+
+    /// SSH gateway listen address; `None` turns the gateway off.
+    pub ssh_listen: Option<String>,
+    /// Host and port people connect to, for the paste-ready `ssh` line.
+    pub ssh_public_host: Option<String>,
+    pub ssh_public_port: u16,
+
+    /// Agent session limits.
+    pub session_limits: Limits,
+    pub session_idle: Duration,
+    pub session_save_every: Duration,
+    pub max_sessions: usize,
+
+    /// Docker network package builds run on, and the allowlisting proxy on it.
+    pub package_network: Option<String>,
+    pub package_proxy: Option<String>,
+    pub ctan_repository: Option<String>,
+    pub layer_max_bytes: i64,
+    pub layer_timeout: Duration,
+
+    /// Daily backup time, minutes after midnight UTC.
+    pub backup_at_min: u32,
+    pub restic_image: String,
+    /// `KEY=value` restic settings passed through from the server's environment.
+    pub restic_env: Vec<String>,
+
+    /// Git mirror URL template (`{slug}`, `{id}`), off when `None`.
+    pub mirror_url: Option<String>,
+    /// SSH private key for mirror pushes.
+    pub mirror_key: Option<PathBuf>,
 }
+
+/// Prefixes of environment variables restic and its backends read.
+const RESTIC_PREFIXES: &[&str] = &[
+    "RESTIC_", "AWS_", "B2_", "AZURE_", "GOOGLE_", "OS_", "ST_", "RCLONE_",
+];
 
 const DEFAULT_EXEC_ALLOW: &str =
     "kpsewhich,texdoc,latexmk,luaotfload-tool,tlmgr,texcount,biber,bibtex,makeindex,makeglossaries,fc-list,fc-match,lualatex,pdflatex,xelatex";
@@ -80,7 +120,7 @@ impl Config {
         }
 
         let data_dir = PathBuf::from(var("TEXDOJO_DATA_DIR").unwrap_or_else(|| "./data".into()));
-        std::fs::create_dir_all(data_dir.join("envs"))
+        std::fs::create_dir_all(data_dir.join("documents"))
             .with_context(|| format!("creating {}", data_dir.display()))?;
         let data_dir = data_dir.canonicalize()?;
         let host_data_dir = var("TEXDOJO_HOST_DATA_DIR")
@@ -100,7 +140,51 @@ impl Config {
             tmp_bytes: num::<u64>("TEXDOJO_TMP_MB", 512)? * 1024 * 1024,
         };
 
+        let session_limits = Limits {
+            memory_bytes: num::<i64>("TEXDOJO_SESSION_MEMORY_MB", memory_mb)? * 1024 * 1024,
+            cpus: num("TEXDOJO_SESSION_CPUS", limits.cpus)?,
+            pids: num("TEXDOJO_SESSION_PIDS", 512)?,
+            timeout: Duration::from_secs(u64::MAX / 4),
+            tmp_bytes: limits.tmp_bytes,
+        };
+        let ssh_listen = match var("TEXDOJO_SSH_LISTEN") {
+            Some(v) if v == "off" || v == "0" => None,
+            Some(v) => Some(v),
+            None => Some("0.0.0.0:2222".into()),
+        };
+        let backup_at = var("TEXDOJO_BACKUP_AT").unwrap_or_else(|| "03:30".into());
+        let backup_at_min = parse_hhmm(&backup_at)
+            .with_context(|| format!("TEXDOJO_BACKUP_AT must be HH:MM (UTC), got {backup_at:?}"))?;
+        let mut restic_env: Vec<String> = std::env::vars()
+            .filter(|(k, v)| !v.is_empty() && RESTIC_PREFIXES.iter().any(|p| k.starts_with(p)))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        restic_env.sort();
+
         Ok(Config {
+            owner_name: var("TEXDOJO_OWNER_NAME").unwrap_or_else(|| "owner".into()),
+            owner_email: var("TEXDOJO_OWNER_EMAIL").unwrap_or_else(|| "owner@texdojo".into()),
+            pdf_keep: num("TEXDOJO_PDF_KEEP", 20)?,
+            ssh_listen,
+            ssh_public_host: var("TEXDOJO_SSH_HOST"),
+            ssh_public_port: num("TEXDOJO_SSH_PUBLIC_PORT", 2222)?,
+            session_limits,
+            session_idle: Duration::from_secs(num::<u64>("TEXDOJO_SESSION_IDLE_MINS", 60)? * 60),
+            session_save_every: Duration::from_secs(
+                num::<u64>("TEXDOJO_SESSION_SAVE_MINS", 10)?.max(1) * 60,
+            ),
+            max_sessions: num("TEXDOJO_MAX_SESSIONS", 4)?,
+            package_network: var("TEXDOJO_PACKAGE_NETWORK"),
+            package_proxy: var("TEXDOJO_PACKAGE_PROXY"),
+            ctan_repository: var("TEXDOJO_CTAN_REPOSITORY"),
+            layer_max_bytes: num::<i64>("TEXDOJO_LAYER_MAX_MB", 2048)? * 1024 * 1024,
+            layer_timeout: Duration::from_secs(num("TEXDOJO_LAYER_TIMEOUT_SECS", 1200)?),
+            backup_at_min,
+            restic_image: var("TEXDOJO_RESTIC_IMAGE")
+                .unwrap_or_else(|| "restic/restic:0.18.1".into()),
+            restic_env,
+            mirror_url: var("TEXDOJO_MIRROR_URL"),
+            mirror_key: var("TEXDOJO_MIRROR_KEY").map(PathBuf::from),
             listen: var("TEXDOJO_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into()),
             base_path,
             token,
@@ -123,16 +207,36 @@ impl Config {
         })
     }
 
-    pub fn envs_dir(&self) -> PathBuf {
-        self.data_dir.join("envs")
+    /// Folder of one document: `repo.git`, `snap`, `build`, `pdfs`, `sessions`.
+    pub fn doc_dir(&self, id: &str) -> PathBuf {
+        self.data_dir.join("documents").join(id)
     }
 
-    pub fn env_dir(&self, id: &str) -> PathBuf {
-        self.envs_dir().join(id)
+    /// A path under the data folder, as the Docker host sees it.
+    pub fn host_path(&self, rel: &str) -> String {
+        format!("{}/{rel}", self.host_data_dir)
     }
 
-    pub fn host_env_dir(&self, id: &str) -> String {
-        format!("{}/envs/{id}", self.host_data_dir)
+    pub fn host_doc_dir(&self, id: &str, sub: &str) -> String {
+        self.host_path(&format!("documents/{id}/{sub}"))
+    }
+
+    /// Whether restic snapshots are configured.
+    pub fn snapshots_enabled(&self) -> bool {
+        self.restic_env
+            .iter()
+            .any(|e| e.starts_with("RESTIC_REPOSITORY="))
+    }
+
+    /// The paste-ready SSH line for a document.
+    pub fn ssh_line(&self, slug: &str) -> Option<String> {
+        self.ssh_listen.as_ref()?;
+        let host = self.ssh_public_host.as_deref()?;
+        Some(if self.ssh_public_port == 22 {
+            format!("ssh {slug}@{host}")
+        } else {
+            format!("ssh -p {} {slug}@{host}", self.ssh_public_port)
+        })
     }
 
     /// `(uid, gid)` of the compile user.
@@ -140,6 +244,12 @@ impl Config {
         let (u, g) = self.run_user.split_once(':')?;
         Some((u.parse().ok()?, g.parse().ok()?))
     }
+}
+
+fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
 /// `"texdojo/"` and `"/texdojo"` both become `"/texdojo"`; `"/"` becomes `""`.
@@ -168,5 +278,7 @@ mod tests {
         assert_eq!(normalize_base_path("texdojo").unwrap(), "/texdojo");
         assert_eq!(normalize_base_path("/texdojo/").unwrap(), "/texdojo");
         assert!(normalize_base_path("/a b").is_err());
+        assert_eq!(parse_hhmm("03:30"), Some(210));
+        assert_eq!(parse_hhmm("24:00"), None);
     }
 }

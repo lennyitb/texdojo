@@ -37,6 +37,8 @@ services:
     image: tecnativa/docker-socket-proxy:latest
     restart: unless-stopped
     environment:
+      # Listen on IPv4 only; the proxy is reached over a private Docker network.
+      DISABLE_IPV6: 1
       CONTAINERS: 1
       IMAGES: 1
       BUILD: 1

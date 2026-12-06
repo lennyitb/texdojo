@@ -1,0 +1,84 @@
+# Agents, sessions and packages
+
+TeX dojo is also a sandbox for AI agents. An agent gets its own identity, a scope of documents, and a session: a private working copy of a document in its own container, on its own git branch. The main line only changes when the session ends and merges cleanly, or when you merge it after review.
+
+## Give an agent access
+
+```sh
+texdojo agent add claude-1 --doc lab-report --key ~/agent_key.pub   # prints its token once
+texdojo agent scope claude-1 --doc lab-report --doc thesis          # change what it may open ('*' = all)
+texdojo agent token claude-1                                        # new token; the old one stops working
+texdojo agent ls
+texdojo agent rm claude-1                                           # its sessions end first
+```
+
+The agent can then connect over SSH (the paste-ready line is in `texdojo show` and `texdojo connect`):
+
+```sh
+ssh -p 2222 lab-report@lenny.zone
+```
+
+The username is the document's slug, and the key decides who is connecting. Or it can use the HTTP API with its token (`texdojo session open|exec|save|end`).
+
+`texdojo ssh-config` writes `<slug>.texdojo` host entries into `~/.ssh/config`, so `ssh lab-report.texdojo` works too.
+
+## Inside a session
+
+The agent lands in `/work`, a copy of the document's head on branch `session/<id>`, as a non-root user, with no network, a read-only root filesystem, and memory, CPU and process limits. Everything in the compile image is there (TeX Live, fonts, classes, and the document's extra packages).
+
+```sh
+texdojo save -m "Rewrite the method section"   # commit /work on the session branch
+texdojo status                                 # branch, base, last save
+texdojo deps apply                             # rebuild the package layer after editing texdojo.toml
+texdojo end                                    # save, merge back, close the session
+texdojo help
+```
+
+Work is also saved every 10 minutes and when the session ends. A session with no connection ends after `TEXDOJO_SESSION_IDLE_MINS` (60).
+
+When it ends, the branch is fast-forwarded into main if main hasn't moved since the session started. Otherwise it waits for you:
+
+```sh
+texdojo review                  # branches waiting for review
+texdojo review diff <session>   # what the agent changed
+texdojo review merge <session>  # three-way merge into main (stops on conflicts)
+texdojo review discard <session>
+```
+
+Agent commits carry the agent as author plus `Agent:` and `Session:` trailers, so `texdojo log` shows who wrote what, and `texdojo log --author claude-1` filters by it.
+
+Agents can't push to main directly, tag, restore, approve shell escape, manage identities, or see documents outside their scope.
+
+## Extra packages: texdojo.toml
+
+A document can ask for packages beyond the compile image:
+
+```toml
+[python]
+packages = ["numpy", "matplotlib==3.9.2"]
+
+[apt]
+packages = ["gnuplot"]
+
+[tex]
+packages = ["some-ctan-package"]
+
+[build]
+shell_escape = true
+```
+
+The server builds a per-document layer on top of the compile image, keyed by a hash of the package list, so documents with the same list share one. Python packages go into a virtualenv on the `PATH`. Builds and sessions of that document use the layer; containers stay offline.
+
+- Layers are built on an internal network whose only exit is the `pkgproxy` allowlist (Debian, PyPI, CTAN mirrors). Edit `docker/pkgproxy/squid.conf` to allow another mirror.
+- A layer may add at most `TEXDOJO_LAYER_MAX_MB` (2048) and take at most `TEXDOJO_LAYER_TIMEOUT_SECS` (1200) to build.
+- Unused layers are deleted nightly. `texdojo packages` shows which packages documents use, so common ones can move into the base image.
+
+## Shell escape
+
+`[build] shell_escape = true` only takes effect after the owner approves it:
+
+```sh
+texdojo approve lab-report          # or --revoke
+```
+
+Agents can request it in `texdojo.toml` but can't approve it. Turning it off clears the approval, so turning it back on needs a new one. Without approval, builds use TeX Live's restricted list and say so in the log.

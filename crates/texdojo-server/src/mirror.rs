@@ -85,6 +85,14 @@ pub async fn worker(state: SharedState, mut rx: mpsc::UnboundedReceiver<String>)
         pending.extend(docs.into_iter().map(|d| d.id));
     }
     loop {
+        for id in std::mem::take(&mut pending) {
+            let Ok(Some(doc)) = db::get_document(&state.db, &id).await else {
+                continue;
+            };
+            if let Err(e) = push(&state, &doc).await {
+                warn!(doc = %doc.slug, "mirror push failed: {e:#}");
+            }
+        }
         // Collect wakeups for a moment, so a burst of commits makes one push.
         match tokio::time::timeout(Duration::from_secs(300), rx.recv()).await {
             Ok(Some(id)) => {
@@ -111,14 +119,6 @@ pub async fn worker(state: SharedState, mut rx: mpsc::UnboundedReceiver<String>)
                         }
                     }
                 }
-            }
-        }
-        for id in std::mem::take(&mut pending) {
-            let Ok(Some(doc)) = db::get_document(&state.db, &id).await else {
-                continue;
-            };
-            if let Err(e) = push(&state, &doc).await {
-                warn!(doc = %doc.slug, "mirror push failed: {e:#}");
             }
         }
     }

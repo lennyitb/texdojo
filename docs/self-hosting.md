@@ -1,6 +1,6 @@
 # Self-hosting TeX dojo
 
-TeX dojo needs a Linux host with Docker. The server runs in a container and starts one throwaway container per compile, from a compile image it builds itself on that host (TeX Live + your fonts + your class repos).
+TeX dojo needs a Linux host with Docker. The server runs in a container and starts one throwaway container per build or agent session, from a compile image it builds itself on that host (TeX Live + your fonts + your class repos). Every document is a git repository on the server.
 
 ## 1. Get the code and configure
 
@@ -15,14 +15,21 @@ Edit `.env`:
 | Setting | What it does |
 |---|---|
 | `TEXDOJO_TOKEN` | Bearer token clients must send. Required, 16+ characters. |
-| `TEXDOJO_HOME` | Host folder for `data/` (database and workspaces) and `fonts/`. Default `/srv/texdojo`. |
+| `TEXDOJO_HOME` | Host folder for `data/` (database, document repositories, builds) and `fonts/`. Default `/srv/texdojo`. |
+| `TEXDOJO_OWNER_NAME`, `TEXDOJO_OWNER_EMAIL` | Author of commits made with `TEXDOJO_TOKEN`. |
 | `TEXDOJO_BASE_PATH` | Sub-path when behind a reverse proxy, e.g. `/texdojo`. |
 | `TEXDOJO_PORT` | Host address the server listens on. Default `127.0.0.1:8080`. |
 | `TEXDOJO_CLASS_REPOS` | Git URLs of class repos baked into the image, e.g. `https://github.com/lennyitb/lennylab`. |
 | `TEXDOJO_BASE_IMAGE` | TeX Live image to build on. Pin a year tag to keep documents stable. |
 | `TEXDOJO_MAX_CONCURRENT`, `TEXDOJO_TIMEOUT_SECS`, `TEXDOJO_MEMORY_MB` | Compile limits. |
+| `TEXDOJO_PDF_KEEP` | PDFs kept per document besides tagged versions. Default 20. |
+| `TEXDOJO_SSH_PORT`, `TEXDOJO_SSH_HOST` | SSH gateway port on the host (2222) and the host name shown in connect lines. |
+| `TEXDOJO_SESSION_MEMORY_MB`, `TEXDOJO_SESSION_IDLE_MINS`, `TEXDOJO_MAX_SESSIONS` | Agent session limits. |
+| `TEXDOJO_LAYER_MAX_MB` | Size cap of one document's package layer. Default 2048. |
+| `TEXDOJO_BACKUP_AT`, `RESTIC_*`, `AWS_*` | Nightly snapshots; see [Backups](#6-backups). |
+| `TEXDOJO_MIRROR_URL`, `TEXDOJO_MIRROR_KEY` | Optional git mirror; see [Backups](#6-backups). |
 
-Further server settings (environment variables of the `texdojo` service): `TEXDOJO_CPUS` (2), `TEXDOJO_PIDS` (256), `TEXDOJO_TMP_MB` (512), `TEXDOJO_MAX_UPLOAD_MB` (256), `TEXDOJO_EXEC_ALLOW` (programs `texdojo exec` may run), `TEXDOJO_TEX_IMAGE` (tag of the compile image, `texdojo-tex:local`), `TEXDOJO_DOCKERFILE` (your own compile-image Dockerfile), `TEXDOJO_AUTO_BUILD` (build the image at startup when missing, default on), `TEXDOJO_LOG` (log filter, e.g. `debug`).
+Further server settings (environment variables of the `texdojo` service): `TEXDOJO_CPUS` (2), `TEXDOJO_PIDS` (256), `TEXDOJO_TMP_MB` (512), `TEXDOJO_MAX_UPLOAD_MB` (256), `TEXDOJO_EXEC_ALLOW` (programs `texdojo exec` may run), `TEXDOJO_TEX_IMAGE` (tag of the compile image, `texdojo-tex:local`), `TEXDOJO_DOCKERFILE` (your own compile-image Dockerfile), `TEXDOJO_AUTO_BUILD` (build the image at startup when missing, default on), `TEXDOJO_SESSION_CPUS` (2), `TEXDOJO_SESSION_PIDS` (512), `TEXDOJO_SESSION_SAVE_MINS` (10), `TEXDOJO_LAYER_TIMEOUT_SECS` (1200), `TEXDOJO_CTAN_REPOSITORY` (tlmgr mirror for `[tex]` packages), `TEXDOJO_RESTIC_IMAGE` (`restic/restic:0.18.1`), `TEXDOJO_SSH_LISTEN` (`0.0.0.0:2222`, or `off`), `TEXDOJO_LOG` (log filter, e.g. `debug`).
 
 ## 2. Add fonts
 
@@ -79,9 +86,56 @@ location /texdojo/ {
 
 Streaming responses also send `X-Accel-Buffering: no`, so nginx passes them through live even if buffering is on elsewhere.
 
+## 5. Open the SSH port
+
+Agents connect to the SSH gateway directly, not through nginx. Open `TEXDOJO_SSH_PORT` (2222) in the host's firewall and any router port forward. It accepts public keys only, for agents you registered with `texdojo agent add`, and only drops them into a session container. The host key is created on first start in `data/ssh_host_ed25519_key`; `texdojo status` shows its fingerprint.
+
+## 6. Backups
+
+Every document is a git repository under `data/documents/<id>/repo.git`; every push, agent save and restore is a commit. That protects against mistakes, not against losing the disk. For that, TeX dojo takes nightly [restic](https://restic.net) snapshots of the data folder (repositories, a consistent copy of the database, kept PDFs, agent working copies), at `TEXDOJO_BACKUP_AT` (UTC).
+
+Restic is configured only through its own environment variables, so any restic backend works. An S3-compatible bucket (Backblaze B2, Wasabi, AWS, MinIO...) is the usual choice:
+
+```sh
+# .env
+RESTIC_REPOSITORY=s3:https://s3.us-west-004.backblazeb2.com/my-texdojo-backups
+RESTIC_PASSWORD=...            # openssl rand -hex 32; keep a copy outside this server
+AWS_ACCESS_KEY_ID=...
+AWS_SECRET_ACCESS_KEY=...
+```
+
+Other backends take their own variables (`B2_*`, `AZURE_*`, `GOOGLE_*`, `OS_*`, `RCLONE_*`); add them to the `texdojo` service's environment. The repository is created on the first run. Snapshots are pruned to 7 daily, 4 weekly and 12 monthly. Once a month the server restores the latest snapshot into scratch space and checks every repository and the database (a restore drill).
+
+```sh
+texdojo backup status     # last snapshot, last drill, warnings; exits 1 when something needs attention
+texdojo backup run        # snapshot now
+texdojo backup drill      # restore drill now
+```
+
+`texdojo backup status` warns when the last good snapshot is older than 36 hours.
+
+**Restoring** onto a new host: install TeX dojo as above, then, with the same restic variables set,
+
+```sh
+docker compose stop texdojo
+restic restore latest --target /tmp/restore
+sudo rsync -a /tmp/restore/data/ /srv/texdojo/data/
+sudo mv /srv/texdojo/data/.backup/texdojo.sqlite /srv/texdojo/data/texdojo.db
+docker compose up -d
+```
+
+**Git mirror (optional, off by default).** Set `TEXDOJO_MIRROR_URL` to a URL template such as `git@github.com:you/{slug}.git` (`{id}` also works) and `TEXDOJO_MIRROR_KEY` to a deploy key file under `TEXDOJO_HOME` that may push there. After every commit the server pushes `main` and tags; failures are retried every 5 minutes and shown in `texdojo backup status`. The remote repositories must already exist.
+
+## Upgrading from the environment-based version
+
+On first start, the new server turns each old environment into a document with the same id, keeping its files as the first commit, and moves the old folders to `data/envs-migrated/`. Folders linked with the old CLI keep working: the new CLI reads their `.texdojo/env.json`. Delete `data/envs-migrated/` once you're happy.
+
 ## Security notes
 
-- Each compile runs with no network, a read-only root filesystem, all capabilities dropped, `no-new-privileges`, a non-root user (`TEXDOJO_RUN_USER`, default `1000:1000`), and memory, CPU, PID and time limits. Only the document's own workspace is mounted.
-- Shell escape is limited to TeX Live's restricted list, and `latexmkrc` files are ignored (they are Perl).
-- The server talks to Docker through a socket proxy that allows only container, image and build calls. Docker access is still root-equivalent on the host, so keep the token secret and the port private.
+- Each build and session runs with no network, a read-only root filesystem, all capabilities dropped, `no-new-privileges`, a non-root user (`TEXDOJO_RUN_USER`, default `1000:1000`), and memory, CPU, PID and time limits. Builds see the version's files read-only plus an output folder; sessions see only their working copy.
+- The server never follows paths an agent can write: it reads and writes session working copies through Docker's archive API, and commits from that.
+- Shell escape is limited to TeX Live's restricted list unless a document asks for it in `texdojo.toml` and the owner approves it. `latexmkrc` files are ignored (they are Perl).
+- Package layers are built from validated package names, without a shell, on a network that only reaches the allowlisted mirrors.
+- The server talks to Docker through a socket proxy that allows only container, exec, image and build calls. Docker access is still root-equivalent on the host, so keep the owner token secret and the HTTP port private.
+- Agent tokens are stored hashed. Agents can only open documents in their scope and can't change the main line except through a session merge.
 - The server runs as root inside its container so it can hand workspace files to the compile user.

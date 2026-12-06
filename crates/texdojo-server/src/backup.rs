@@ -404,7 +404,7 @@ pub async fn status(state: &SharedState) -> Result<BackupStatus> {
                 };
                 if behind > 1 {
                     s.warnings.push(format!(
-                        "{} is behind its mirror{}",
+                        "the mirror of {} is behind{}",
                         d.slug,
                         match &m.last_error {
                             Some(e) => format!(": {e}"),

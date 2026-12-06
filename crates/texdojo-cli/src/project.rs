@@ -45,7 +45,8 @@ pub fn save_state(root: &Path, state: &State) -> Result<()> {
 }
 
 /// Source files under `root` with their git blob ids: skips dotfiles, anything
-/// .gitignore'd or .texdojoignore'd, build output and very large files.
+/// .gitignore'd or .texdojoignore'd, build output, pull conflict copies and
+/// very large files.
 pub fn scan(root: &Path, main_stem: &str) -> Result<BTreeMap<String, String>> {
     let mut files = BTreeMap::new();
     let walker = ignore::WalkBuilder::new(root)
@@ -64,6 +65,10 @@ pub fn scan(root: &Path, main_stem: &str) -> Result<BTreeMap<String, String>> {
         }
         let rel = wire_path(entry.path().strip_prefix(root)?);
         if is_build_artifact(&rel, main_stem) {
+            continue;
+        }
+        if rel.ends_with(".theirs") {
+            eprintln!("texdojo: not uploading {rel} (a `texdojo pull` conflict copy; delete it once resolved)");
             continue;
         }
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);

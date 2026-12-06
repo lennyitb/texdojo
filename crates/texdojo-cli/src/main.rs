@@ -470,13 +470,20 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             dir,
         } => {
             let c = client(&cli)?;
-            let root = match dir {
+            let mut root = match dir {
                 Some(d) => {
                     std::fs::create_dir_all(d)?;
                     d.canonicalize()?
                 }
                 None => std::env::current_dir()?,
             };
+            // `texdojo new "Title"` in a folder without .tex files makes a
+            // new folder named after the document, like `git clone`.
+            let in_subdir = dir.is_none()
+                && title.is_some()
+                && !std::fs::read_dir(&root)?
+                    .flatten()
+                    .any(|e| e.path().extension().is_some_and(|x| x == "tex"));
             if project::load_state(&root).is_some_and(|s| s.server == c.base()) {
                 bail!("{} is already linked to a document", root.display());
             }
@@ -506,6 +513,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     },
                 )
                 .await?;
+            if in_subdir {
+                root = root.join(&d.slug);
+                std::fs::create_dir_all(&root)?;
+            }
             let mut state = State {
                 server: c.base().to_string(),
                 doc_id: d.id.clone(),
@@ -1221,7 +1232,15 @@ async fn ensure_doc(c: &Client, doc: &Doc) -> Result<State> {
             .get::<Document>(&format!("/documents/{}", state.doc_id))
             .await
         {
-            Ok(_) => return Ok(state),
+            Ok(d) => {
+                // Folders from before documents had slugs: remember it now.
+                let mut state = state;
+                if state.slug != d.slug {
+                    state.slug = d.slug;
+                    project::save_state(&doc.root, &state)?;
+                }
+                return Ok(state);
+            }
             Err(e) if is_not_found(&e) => {
                 eprintln!(
                     "texdojo: document {} is gone; creating a new one",
@@ -1572,12 +1591,25 @@ async fn agent(c: &Client, cmd: &AgentCmd) -> Result<ExitCode> {
         }
         AgentCmd::Ls => {
             let ids: Vec<Identity> = c.get("/identities").await?;
+            // Scopes are stored as document ids; show slugs.
+            let mut docs: Vec<Document> = c.get("/documents").await.unwrap_or_default();
+            docs.extend(
+                c.get::<Vec<Document>>("/documents?archived=true")
+                    .await
+                    .unwrap_or_default(),
+            );
+            let slug = |id: &String| {
+                docs.iter()
+                    .find(|d| &d.id == id)
+                    .map(|d| d.slug.clone())
+                    .unwrap_or_else(|| id.clone())
+            };
             for i in ids {
                 println!(
                     "{:<16} {:<6} docs: {:<30} keys: {}",
                     i.name,
                     format!("{:?}", i.kind).to_lowercase(),
-                    i.documents.join(","),
+                    i.documents.iter().map(slug).collect::<Vec<_>>().join(","),
                     i.keys.len()
                 );
             }

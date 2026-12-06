@@ -11,7 +11,9 @@ use anyhow::{Context, Result};
 use bollard::container::LogOutput;
 use bollard::Docker;
 use clap::{Parser, ValueEnum};
-use texdojo_runner::{compile, ensure_image, workspace_user, CompileSpec, Engine, Limits};
+use texdojo_runner::{
+    compile_command, ensure_image, run as run_container, workspace_user, Engine, Limits, RunSpec,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -57,9 +59,9 @@ enum EngineArg {
 impl From<EngineArg> for Engine {
     fn from(e: EngineArg) -> Self {
         match e {
-            EngineArg::Lualatex => Engine::LuaLatex,
-            EngineArg::Xelatex => Engine::XeLatex,
-            EngineArg::Pdflatex => Engine::PdfLatex,
+            EngineArg::Lualatex => Engine::Lualatex,
+            EngineArg::Xelatex => Engine::Xelatex,
+            EngineArg::Pdflatex => Engine::Pdflatex,
         }
     }
 }
@@ -85,14 +87,14 @@ async fn run() -> Result<ExitCode> {
 
     ensure_image(&docker, &args.image, |line| eprintln!("texdojo: {line}")).await?;
 
-    let spec = CompileSpec {
-        user: args
-            .user
-            .clone()
-            .unwrap_or_else(|| workspace_user(&args.dir)),
-        workspace: args.dir,
-        main_file: args.main,
-        engine: args.engine.into(),
+    let dir = args
+        .dir
+        .canonicalize()
+        .with_context(|| format!("{} not found", args.dir.display()))?;
+    let spec = RunSpec {
+        user: args.user.clone().unwrap_or_else(|| workspace_user(&dir)),
+        host_workspace: dir.to_string_lossy().into_owned(),
+        cmd: compile_command(args.engine.into(), &args.main),
         image: args.image,
         limits: Limits {
             memory_bytes: args.memory_mb * 1024 * 1024,
@@ -103,8 +105,8 @@ async fn run() -> Result<ExitCode> {
         },
     };
 
-    eprintln!("texdojo: compiling {} in a fresh container", spec.main_file);
-    let outcome = compile(&docker, &spec, |out| {
+    eprintln!("texdojo: compiling {} in a fresh container", args.main);
+    let outcome = run_container(&docker, &spec, |out| {
         let (mut sink, bytes): (Box<dyn Write>, _) = match out {
             LogOutput::StdErr { message } => (Box::new(std::io::stderr()), message),
             LogOutput::StdOut { message } | LogOutput::Console { message } => {

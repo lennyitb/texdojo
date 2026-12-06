@@ -16,3 +16,5 @@ bollard.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 tokio.workspace = true
+texdojo-api.workspace = true
+bytes.workspace = true

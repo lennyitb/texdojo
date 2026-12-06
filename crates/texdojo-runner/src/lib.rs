@@ -6,7 +6,7 @@
 //! always removed when the compile ends, whether it succeeded, failed or timed out.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -14,8 +14,8 @@ use bollard::container::LogOutput;
 use bollard::errors::Error as DockerError;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
-    CreateImageOptionsBuilder, KillContainerOptionsBuilder, LogsOptionsBuilder,
-    RemoveContainerOptionsBuilder, WaitContainerOptionsBuilder,
+    BuildImageOptionsBuilder, CreateImageOptionsBuilder, KillContainerOptionsBuilder,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, WaitContainerOptionsBuilder,
 };
 use bollard::Docker;
 use futures_util::StreamExt;
@@ -23,23 +23,7 @@ use futures_util::StreamExt;
 /// Where the workspace is mounted inside the compile container.
 pub const WORKDIR: &str = "/work";
 
-/// TeX engine passed to latexmk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Engine {
-    LuaLatex,
-    XeLatex,
-    PdfLatex,
-}
-
-impl Engine {
-    fn latexmk_flag(self) -> &'static str {
-        match self {
-            Engine::LuaLatex => "-lualatex",
-            Engine::XeLatex => "-xelatex",
-            Engine::PdfLatex => "-pdf",
-        }
-    }
-}
+pub use texdojo_api::Engine;
 
 /// Resource limits for one compile container.
 #[derive(Debug, Clone)]
@@ -68,19 +52,47 @@ impl Default for Limits {
     }
 }
 
-/// What to compile and how.
+/// One throwaway container run against a workspace.
 #[derive(Debug, Clone)]
-pub struct CompileSpec {
-    /// Host folder holding the document; mounted read-write at [`WORKDIR`].
-    pub workspace: PathBuf,
-    /// Main file, relative to the workspace.
-    pub main_file: String,
-    pub engine: Engine,
+pub struct RunSpec {
+    /// Workspace path as the Docker daemon sees it; mounted read-write at [`WORKDIR`].
+    pub host_workspace: String,
+    /// Program and arguments, run in [`WORKDIR`].
+    pub cmd: Vec<String>,
     /// TeX image, e.g. `texlive/texlive:latest`.
     pub image: String,
-    /// User the compile runs as, `uid:gid`. Never root.
+    /// User the run happens as, `uid:gid`. Never root.
     pub user: String,
     pub limits: Limits,
+}
+
+/// Runs before every command in the container. luaotfload only reads its font
+/// names database from the first *writable* cache folder, so the cache baked into
+/// the image (TEXMFSYSVAR) is copied to the tmpfs first. That takes well under a
+/// second and saves a full font scan (several seconds) on every compile.
+const PRELUDE: &str = r#"v="${TEXMFVAR:-/tmp/texmf-var}"
+s="$(kpsewhich -var-value TEXMFSYSVAR 2>/dev/null)"
+mkdir -p "$v"
+if [ -n "$s" ] && [ -d "$s/luatex-cache" ]; then cp -R "$s/luatex-cache" "$v/" 2>/dev/null || true; fi
+exec "$@""#;
+
+/// The latexmk command line for a compile.
+pub fn compile_command(engine: Engine, main_file: &str) -> Vec<String> {
+    [
+        "latexmk",
+        engine.latexmk_flag(),
+        "-interaction=nonstopmode",
+        "-halt-on-error",
+        "-file-line-error",
+        "-synctex=1",
+        // Skip latexmkrc files: they are Perl, so honoring them would amount to
+        // shell escape. Shell escape itself stays at TeX Live's restricted default.
+        "-norc",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .chain(std::iter::once(main_file.to_string()))
+    .collect()
 }
 
 /// How a compile ended.
@@ -98,37 +110,18 @@ impl CompileOutcome {
     }
 }
 
-impl CompileSpec {
-    /// The latexmk command line run inside the container.
-    pub fn command(&self) -> Vec<String> {
-        [
-            "latexmk",
-            self.engine.latexmk_flag(),
-            "-interaction=nonstopmode",
-            "-halt-on-error",
-            "-file-line-error",
-            "-synctex=1",
-            // Skip latexmkrc files: they are Perl, so honoring them would amount to
-            // shell escape. Shell escape itself stays at TeX Live's restricted default.
-            "-norc",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .chain(std::iter::once(self.main_file.clone()))
-        .collect()
-    }
-
+impl RunSpec {
     /// The container definition, with all hardening applied.
     pub fn container_config(&self) -> Result<ContainerCreateBody> {
-        let workspace = self
-            .workspace
-            .canonicalize()
-            .with_context(|| format!("workspace {} not found", self.workspace.display()))?;
-        if !workspace.is_dir() {
-            bail!("workspace {} is not a directory", workspace.display());
+        if self.host_workspace.is_empty() || self.host_workspace.contains(':') {
+            bail!("invalid workspace path {:?}", self.host_workspace);
         }
-        if self.user.starts_with("0:") || self.user == "0" || self.user == "root" {
-            bail!("refusing to compile as root");
+        let uid = self.user.split(':').next().unwrap_or("");
+        if uid.is_empty() || uid == "0" || uid == "root" {
+            bail!("refusing to run as root");
+        }
+        if self.cmd.is_empty() {
+            bail!("empty command");
         }
 
         let tmpfs = HashMap::from([(
@@ -137,7 +130,7 @@ impl CompileSpec {
         )]);
 
         let host_config = HostConfig {
-            binds: Some(vec![format!("{}:{WORKDIR}:rw", workspace.display())]),
+            binds: Some(vec![format!("{}:{WORKDIR}:rw", self.host_workspace)]),
             network_mode: Some("none".into()),
             readonly_rootfs: Some(true),
             cap_drop: Some(vec!["ALL".into()]),
@@ -153,17 +146,26 @@ impl CompileSpec {
 
         Ok(ContainerCreateBody {
             image: Some(self.image.clone()),
-            cmd: Some(self.command()),
+            cmd: Some(
+                ["sh", "-c", PRELUDE, "texdojo"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .chain(self.cmd.iter().cloned())
+                    .collect(),
+            ),
             working_dir: Some(WORKDIR.into()),
             user: Some(self.user.clone()),
             network_disabled: Some(true),
             env: Some(vec![
-                // The root filesystem is read-only, so caches go to the tmpfs.
+                // The root filesystem is read-only, so per-run caches go to the tmpfs.
+                // Caches baked into the image (TEXMFSYSVAR) are still read from there.
                 "HOME=/tmp".into(),
                 "TEXMFVAR=/tmp/texmf-var".into(),
                 "TEXMFCONFIG=/tmp/texmf-config".into(),
                 "SOURCE_DATE_EPOCH=0".into(),
+                "max_print_line=10000".into(),
             ]),
+            labels: Some(HashMap::from([("texdojo".to_string(), "run".to_string())])),
             host_config: Some(host_config),
             ..Default::default()
         })
@@ -204,18 +206,18 @@ pub async fn ensure_image(
     Ok(())
 }
 
-/// Runs one compile in a fresh container and streams its output to `on_log`.
+/// Runs `spec` in a fresh container and streams its output to `on_log`.
 /// The container is removed before this returns.
-pub async fn compile(
+pub async fn run(
     docker: &Docker,
-    spec: &CompileSpec,
+    spec: &RunSpec,
     mut on_log: impl FnMut(LogOutput),
 ) -> Result<CompileOutcome> {
     let config = spec.container_config()?;
     let created = docker
         .create_container(None, config)
         .await
-        .context("creating compile container")?;
+        .context("creating container")?;
     let id = created.id;
 
     let result = run_and_wait(docker, &id, spec.limits.timeout, &mut on_log).await;
@@ -304,15 +306,82 @@ pub fn workspace_user(workspace: &Path) -> String {
     "1000:1000".to_string()
 }
 
+/// Builds `tag` from a tarred build context (Dockerfile at its root), reporting each
+/// output line to `on_line`. Fails if the build reports an error.
+pub async fn build_image(
+    docker: &Docker,
+    tag: &str,
+    context_tar: bytes::Bytes,
+    build_args: &HashMap<String, String>,
+    mut on_line: impl FnMut(&str),
+) -> Result<()> {
+    let opts = BuildImageOptionsBuilder::new()
+        .t(tag)
+        .dockerfile("Dockerfile")
+        .rm(true)
+        .forcerm(true)
+        .buildargs(build_args)
+        .build();
+    let mut stream = docker.build_image(opts, None, Some(bollard::body_full(context_tar)));
+    while let Some(item) = stream.next().await {
+        let info = item.context("building image")?;
+        if let Some(detail) = info.error_detail {
+            bail!(
+                "image build failed: {}",
+                detail.message.unwrap_or_else(|| "unknown error".into())
+            );
+        }
+        if let Some(text) = info.stream.or(info.status) {
+            on_line(&text);
+        }
+    }
+    Ok(())
+}
+
+/// `(id, created)` of `image`, or `None` if the Docker host does not have it.
+pub async fn image_info(docker: &Docker, image: &str) -> Option<(String, String)> {
+    let img = docker
+        .inspect_image(
+            image,
+            None::<bollard::query_parameters::InspectImageOptions>,
+        )
+        .await
+        .ok()?;
+    Some((img.id.unwrap_or_default(), img.created.unwrap_or_default()))
+}
+
+/// Removes containers left behind by an earlier server process (e.g. after a crash).
+/// Returns how many were removed.
+pub async fn remove_orphans(docker: &Docker) -> Result<usize> {
+    let filters = HashMap::from([("label", vec!["texdojo=run"])]);
+    let opts = bollard::query_parameters::ListContainersOptionsBuilder::new()
+        .all(true)
+        .filters(&filters)
+        .build();
+    let list = docker.list_containers(Some(opts)).await?;
+    let mut n = 0;
+    for c in list {
+        if let Some(id) = c.id {
+            let remove = RemoveContainerOptionsBuilder::new()
+                .force(true)
+                .v(true)
+                .build();
+            if docker.remove_container(&id, Some(remove)).await.is_ok() {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn spec(dir: &Path) -> CompileSpec {
-        CompileSpec {
-            workspace: dir.to_path_buf(),
-            main_file: "main.tex".into(),
-            engine: Engine::LuaLatex,
+    fn spec() -> RunSpec {
+        RunSpec {
+            host_workspace: "/srv/texdojo/envs/abc".into(),
+            cmd: compile_command(Engine::Lualatex, "main.tex"),
             image: "texlive/texlive:latest".into(),
             user: "1000:1000".into(),
             limits: Limits::default(),
@@ -321,9 +390,11 @@ mod tests {
 
     #[test]
     fn config_is_hardened() {
-        let dir = std::env::temp_dir();
-        let cfg = spec(&dir).container_config().unwrap();
+        let cfg = spec().container_config().unwrap();
         let host = cfg.host_config.unwrap();
+        let cmd = cfg.cmd.clone().unwrap();
+        assert_eq!(&cmd[..2], ["sh", "-c"]);
+        assert_eq!(cmd[4], "latexmk");
         assert_eq!(host.network_mode.as_deref(), Some("none"));
         assert_eq!(cfg.network_disabled, Some(true));
         assert_eq!(host.readonly_rootfs, Some(true));
@@ -334,22 +405,29 @@ mod tests {
             .contains(&"no-new-privileges:true".to_string()));
         assert!(host.pids_limit.unwrap() > 0);
         assert_eq!(host.memory, host.memory_swap);
-        assert_eq!(host.binds.unwrap().len(), 1);
+        assert_eq!(
+            host.binds.unwrap(),
+            vec!["/srv/texdojo/envs/abc:/work:rw".to_string()]
+        );
     }
 
     #[test]
     fn command_has_no_shell_escape() {
-        let cmd = spec(Path::new(".")).command();
+        let cmd = compile_command(Engine::Lualatex, "main.tex");
         assert_eq!(cmd.first().map(String::as_str), Some("latexmk"));
         assert!(cmd.contains(&"-lualatex".to_string()));
+        assert!(cmd.contains(&"-norc".to_string()));
         assert!(!cmd.iter().any(|a| a.contains("shell-escape")));
         assert_eq!(cmd.last().map(String::as_str), Some("main.tex"));
     }
 
     #[test]
-    fn refuses_root() {
-        let mut s = spec(&std::env::temp_dir());
+    fn refuses_root_and_bad_paths() {
+        let mut s = spec();
         s.user = "0:0".into();
+        assert!(s.container_config().is_err());
+        let mut s = spec();
+        s.host_workspace = "/a:/etc".into();
         assert!(s.container_config().is_err());
     }
 }

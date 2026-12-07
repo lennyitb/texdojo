@@ -446,6 +446,77 @@ pub struct WhoAmI {
     pub ssh: Option<String>,
 }
 
+/// Which kind of Claude credential the gateway holds for someone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    /// A claude.ai subscription token from `claude setup-token`.
+    Oauth,
+    /// A Claude Console API key.
+    ApiKey,
+}
+
+impl CredentialKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredentialKind::Oauth => "oauth",
+            CredentialKind::ApiKey => "api_key",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CredentialKind> {
+        match s {
+            "oauth" => Some(CredentialKind::Oauth),
+            "api_key" => Some(CredentialKind::ApiKey),
+            _ => None,
+        }
+    }
+
+    /// Guesses the kind from the secret's prefix.
+    pub fn detect(secret: &str) -> Option<CredentialKind> {
+        if secret.starts_with("sk-ant-oat") {
+            Some(CredentialKind::Oauth)
+        } else if secret.starts_with("sk-ant-api") || secret.starts_with("sk-ant-admin") {
+            Some(CredentialKind::ApiKey)
+        } else {
+            None
+        }
+    }
+}
+
+/// The caller's stored Claude credential, without the secret.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCredential {
+    pub configured: bool,
+    pub kind: Option<CredentialKind>,
+    /// The first and last few characters, e.g. `sk-ant-oat01-…Xy9z`.
+    pub hint: Option<String>,
+    pub created_at: Option<String>,
+    pub last_used_at: Option<String>,
+}
+
+/// `PUT /agent/credentials`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetCredential {
+    pub secret: String,
+    /// Detected from the secret's prefix when left out.
+    #[serde(default)]
+    pub kind: Option<CredentialKind>,
+    /// Check the credential with a tiny request before storing it (default true).
+    #[serde(default)]
+    pub verify: Option<bool>,
+}
+
+/// Result of checking a credential against the Claude API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialCheck {
+    pub ok: bool,
+    pub kind: CredentialKind,
+    /// HTTP status from the Claude API, when it answered.
+    pub status: Option<u16>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub error: String,

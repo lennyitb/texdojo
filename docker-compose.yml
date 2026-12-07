@@ -50,6 +50,19 @@ services:
       TEXDOJO_FONTS_DIR: ${TEXDOJO_HOME:-/srv/texdojo}/fonts
       # Talk to Docker through the socket proxy below, never the raw socket.
       DOCKER_HOST: tcp://docker-proxy:2375
+      # Claude agents. Their containers join only the internal texdojo-agents
+      # network, where the one thing they can reach is this server's model
+      # gateway (port 8790, never published); it holds the real credential.
+      TEXDOJO_SECRET_KEY: ${TEXDOJO_SECRET_KEY:-}
+      TEXDOJO_AGENT_NETWORK: texdojo-agents
+      TEXDOJO_AGENT_GATEWAY_URL: http://texdojo:8790
+      TEXDOJO_AGENT_MODEL: ${TEXDOJO_AGENT_MODEL:-claude-opus-5-5}
+      TEXDOJO_AGENT_MAX_TURNS: ${TEXDOJO_AGENT_MAX_TURNS:-100}
+      TEXDOJO_AGENT_MAX_MINUTES: ${TEXDOJO_AGENT_MAX_MINUTES:-60}
+      TEXDOJO_AGENT_MAX_TOKENS: ${TEXDOJO_AGENT_MAX_TOKENS:-2000000}
+      TEXDOJO_AGENT_MAX_USD: ${TEXDOJO_AGENT_MAX_USD:-10}
+      TEXDOJO_AGENT_MAX_RUNS: ${TEXDOJO_AGENT_MAX_RUNS:-2}
+      TEXDOJO_AGENT_WEB_SEARCH: ${TEXDOJO_AGENT_WEB_SEARCH:-1}
     # Other restic backends (B2_, AZURE_, GOOGLE_, OS_, ST_, RCLONE_ variables)
     # can be added here or through an env_file.
     volumes:
@@ -58,7 +71,11 @@ services:
       - ${TEXDOJO_PORT:-127.0.0.1:8080}:8080
       # SSH speaks for itself (no nginx in front), so it listens publicly.
       - ${TEXDOJO_SSH_PORT:-2222}:2222
-    networks: [default, docker]
+    networks:
+      default: {}
+      docker: {}
+      agents:
+        aliases: [texdojo]
 
   # Exposes only the Docker API calls TeX dojo needs (containers, exec,
   # images, builds) on a private network. Docker access is still powerful:
@@ -107,6 +124,9 @@ networks:
     internal: true
   packages:
     name: texdojo-packages
+    internal: true
+  agents:
+    name: texdojo-agents
     internal: true
 
 volumes:

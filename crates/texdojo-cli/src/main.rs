@@ -12,10 +12,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use texdojo_api::{
-    always_ignored, main_stem, AddKey, BackupStatus, Build, BuildRequest, CreateDocument,
-    CreateIdentity, DepsStatus, Document, EndResult, Engine, ExecRequest, FileList, Health,
-    Identity, IdentityCreated, ImageInfo, PackageUsage, RestoreRequest, SaveResult, Session,
-    SshKey, SyncHeader, SyncResult, TagRequest, UpdateDocument, UpdateIdentity, Version, WhoAmI,
+    always_ignored, main_stem, AddKey, AgentCredential, BackupStatus, Build, BuildRequest,
+    CreateDocument, CreateIdentity, CredentialCheck, CredentialKind, DepsStatus, Document,
+    EndResult, Engine, ExecRequest, FileList, Health, Identity, IdentityCreated, ImageInfo,
+    PackageUsage, RestoreRequest, SaveResult, Session, SetCredential, SshKey, SyncHeader,
+    SyncResult, TagRequest, UpdateDocument, UpdateIdentity, Version, WhoAmI,
 };
 
 use crate::client::{is_not_found, is_status, Client};
@@ -283,6 +284,25 @@ enum AgentCmd {
     },
     Rm {
         name: String,
+    },
+    /// Store your Claude credential on the server, for agent runs. Paste a token
+    /// from `claude setup-token` (subscription) or a Console API key; it is read
+    /// from stdin, checked with a tiny request, and stored encrypted.
+    Login {
+        /// The credential is a Console API key (detected from its prefix otherwise).
+        #[arg(long)]
+        api_key: bool,
+        /// Store it without the check request.
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Remove your stored Claude credential.
+    Logout,
+    /// Show which Claude credential is stored, and check that it still works.
+    Credential {
+        /// Also send a tiny request to check it.
+        #[arg(long)]
+        test: bool,
     },
 }
 
@@ -1639,8 +1659,81 @@ async fn agent(c: &Client, cmd: &AgentCmd) -> Result<ExitCode> {
             c.delete(&format!("/identities/{}", enc(name))).await?;
             println!("removed {name}");
         }
+        AgentCmd::Login { api_key, no_verify } => {
+            let secret = read_secret(if *api_key {
+                "Claude Console API key: "
+            } else {
+                "Token from `claude setup-token` (or a Console API key): "
+            })?;
+            let cred: AgentCredential = c
+                .send_json(
+                    Method::PUT,
+                    "/agent/credentials",
+                    &SetCredential {
+                        secret,
+                        kind: api_key.then_some(CredentialKind::ApiKey),
+                        verify: Some(!no_verify),
+                    },
+                )
+                .await?;
+            println!(
+                "stored {} ({})",
+                cred_kind(&cred),
+                cred.hint.unwrap_or_default()
+            );
+        }
+        AgentCmd::Logout => {
+            c.delete("/agent/credentials").await?;
+            println!("removed your Claude credential");
+        }
+        AgentCmd::Credential { test } => {
+            let cred: AgentCredential = c.get("/agent/credentials").await?;
+            if !cred.configured {
+                println!("no Claude credential stored; run `texdojo agent login`");
+                return Ok(ExitCode::from(1));
+            }
+            println!(
+                "{} {}  stored {}  last used {}",
+                cred_kind(&cred),
+                cred.hint.clone().unwrap_or_default(),
+                cred.created_at.as_deref().unwrap_or("?"),
+                cred.last_used_at.as_deref().unwrap_or("never")
+            );
+            if *test {
+                let r: CredentialCheck = c.post_empty("/agent/credentials/test").await?;
+                println!("{}: {}", if r.ok { "ok" } else { "FAILED" }, r.message);
+                if !r.ok {
+                    return Ok(ExitCode::from(1));
+                }
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn cred_kind(c: &AgentCredential) -> &'static str {
+    match c.kind {
+        Some(CredentialKind::Oauth) => "subscription token",
+        Some(CredentialKind::ApiKey) => "API key",
+        None => "credential",
+    }
+}
+
+/// Reads a secret from stdin: hidden at a terminal, else the first line.
+fn read_secret(prompt: &str) -> Result<String> {
+    use std::io::IsTerminal;
+    let s = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(prompt)?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line
+    };
+    let s = s.trim().to_string();
+    if s.is_empty() {
+        anyhow::bail!("no credential given");
+    }
+    Ok(s)
 }
 
 fn print_session(s: &Session) {

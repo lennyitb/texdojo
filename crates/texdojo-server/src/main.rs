@@ -1,5 +1,6 @@
 //! TeX dojo server.
 
+mod agent;
 mod api;
 mod auth;
 mod backup;
@@ -47,6 +48,10 @@ pub struct AppState {
     pub sessions: sessions::Registry,
     /// Wakes the mirror worker with a document id.
     pub mirror_tx: tokio::sync::mpsc::UnboundedSender<String>,
+    /// Placeholder tokens of agent runs, for the model gateway.
+    pub agent_grants: agent::Grants,
+    /// Client for the Claude API (gateway and credential checks).
+    pub agent_http: reqwest::Client,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -142,6 +147,7 @@ async fn main() -> Result<()> {
     }
 
     let (mirror_tx, mirror_rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent_http = agent::gateway::http_client(&cfg.agent)?;
     let state = Arc::new(AppState {
         slots: Semaphore::new(cfg.max_concurrent.max(1)),
         cfg,
@@ -154,6 +160,8 @@ async fn main() -> Result<()> {
         backup_running: AtomicBool::new(false),
         sessions: sessions::Registry::default(),
         mirror_tx,
+        agent_grants: agent::Grants::default(),
+        agent_http,
     });
 
     if state.cfg.token.is_none() {
@@ -201,6 +209,18 @@ async fn main() -> Result<()> {
         });
     }
 
+    if state.cfg.agent.gateway_listen.is_some() {
+        if state.cfg.agent.secret_key.is_none() {
+            warn!("TEXDOJO_SECRET_KEY is not set, so Claude credentials can't be stored and agents can't run");
+        }
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = agent::gateway::serve(st).await {
+                error!("agent model gateway stopped: {e:#}");
+            }
+        });
+    }
+
     let app = api::router(state.clone());
     let listener = tokio::net::TcpListener::bind(&state.cfg.listen)
         .await
@@ -230,4 +250,44 @@ async fn main() -> Result<()> {
         .await?;
     // Session containers keep running across restarts; their work is saved by the timer.
     Ok(())
+}
+
+/// A state for tests: a fresh data folder and database, no Docker calls made.
+#[cfg(test)]
+pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    static ENV: std::sync::Once = std::sync::Once::new();
+    ENV.call_once(|| {
+        let base = std::env::temp_dir().join("texdojo-test-data");
+        std::env::set_var("TEXDOJO_NO_AUTH", "1");
+        std::env::set_var("TEXDOJO_DATA_DIR", &base);
+        std::env::set_var(
+            "TEXDOJO_SECRET_KEY",
+            "test-secret-key-0123456789abcdef0123456789",
+        );
+    });
+    let mut cfg = Config::from_env().unwrap();
+    cfg.data_dir = dir.path().to_path_buf();
+    tweak(&mut cfg);
+    let db = db::open(&dir.path().join("texdojo.db")).await.unwrap();
+    db::ensure_owner(&db, &cfg.owner_name).await.unwrap();
+    let (mirror_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let agent_http = agent::gateway::http_client(&cfg.agent).unwrap();
+    let state = Arc::new(AppState {
+        slots: Semaphore::new(1),
+        cfg,
+        db,
+        docker: Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+            .unwrap(),
+        busy: Mutex::new(HashSet::new()),
+        doc_locks: Mutex::new(HashMap::new()),
+        layer_locks: Mutex::new(HashMap::new()),
+        building: AtomicBool::new(false),
+        backup_running: AtomicBool::new(false),
+        sessions: sessions::Registry::default(),
+        mirror_tx,
+        agent_grants: agent::Grants::default(),
+        agent_http,
+    });
+    (state, dir)
 }

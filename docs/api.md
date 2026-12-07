@@ -64,6 +64,17 @@ Builds of one document run one at a time (`409` while busy). While the compile i
 | GET/POST | `/keys` | List; add `{"public_key": "<OpenSSH public key>", "identity"?}` |
 | DELETE | `/keys/{fingerprint}` | Remove a key |
 
+## Claude agents
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/agent/credentials` | **owner.** Your stored Claude credential, masked: `{"configured", "kind": "oauth"\|"api_key", "hint", "created_at", "last_used_at"}` |
+| PUT | `/agent/credentials` | **owner.** Store `{"secret", "kind"?, "verify"?}`. The kind is detected from the prefix (`sk-ant-oat…` subscription token, `sk-ant-api…` API key); unless `verify` is `false`, a tiny request checks it first |
+| DELETE | `/agent/credentials` | **owner.** Remove it |
+| POST | `/agent/credentials/test` | **owner.** Check the stored credential → `{"ok", "kind", "status", "message"}` |
+
+Agent containers don't call these. They reach only the model gateway (port 8790 on the internal `texdojo-agents` network), which accepts `POST /v1/messages` and `/v1/messages/count_tokens` with a per-run placeholder token and forwards them with the real credential.
+
 ## Server
 
 | Method | Path | Does |

@@ -126,7 +126,26 @@ docker compose up -d
 
 **Git mirror (optional, off by default).** Set `TEXDOJO_MIRROR_URL` to a URL template such as `git@github.com:you/{slug}.git` (`{id}` also works) and `TEXDOJO_MIRROR_KEY` to a deploy key file under `TEXDOJO_HOME` that may push there. After every commit the server pushes `main` and tags; failures are retried every 5 minutes and shown in `texdojo backup status`. The remote repositories must already exist.
 
-## 7. Automatic updates (optional)
+## 7. Claude agents (optional)
+
+TeX dojo can run Claude in a document's session container. The container never sees your credential: its only network route is the server's model gateway, which swaps a per-run placeholder token for the real one on the way to the Claude API and counts what each run uses.
+
+```sh
+# .env
+TEXDOJO_SECRET_KEY=<openssl rand -hex 32>   # encrypts stored credentials; keep a copy
+```
+
+Then store a credential, from any machine with the CLI:
+
+```sh
+claude setup-token               # prints a long-lived claude.ai subscription token
+texdojo agent login              # paste it (or a Console API key); it is checked, then stored
+texdojo agent credential --test
+```
+
+A subscription token is for your own use: credentials are stored per person, so anyone else who runs agents logs in with their own. Per-run limits are the `TEXDOJO_AGENT_*` settings in `.env.example`.
+
+## 8. Automatic updates (optional)
 
 CI moves a `deploy` branch to each commit on `main` that passes its checks. A systemd timer on the server checks that branch every 2 minutes and, when it moved, fast-forwards the checkout and runs `docker compose up -d --build`. If the rebuild fails, it rolls the checkout back and restarts the previous version. Nothing reaches into the server: no SSH keys or secrets in GitHub.
 
@@ -153,4 +172,5 @@ On first start, the new server turns each old environment into a document with t
 - Package layers are built from validated package names, without a shell, on a network that only reaches the allowlisted mirrors.
 - The server talks to Docker through a socket proxy that allows only container, exec, image and build calls. Docker access is still root-equivalent on the host, so keep the owner token secret and the HTTP port private.
 - Agent tokens are stored hashed. Agents can only open documents in their scope and can't change the main line except through a session merge.
+- Claude credentials are encrypted at rest with `TEXDOJO_SECRET_KEY` and never enter a container. Agent containers sit on an internal network whose only peer is the model gateway, which accepts only `/v1/messages` calls carrying a live run's placeholder token and refuses them once the run hits its limits.
 - The server runs as root inside its container so it can hand workspace files to the compile user.

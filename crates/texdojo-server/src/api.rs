@@ -29,7 +29,7 @@ use crate::auth::{self, Caller};
 use crate::db::{self, DocRow};
 use crate::docs::{self, with_repo};
 use crate::manifest::{self, Manifest};
-use crate::{backup, builds, gitrepo, image, layers, sessions, SharedState};
+use crate::{agent, backup, builds, gitrepo, image, layers, sessions, SharedState};
 
 pub struct AppError(StatusCode, String);
 
@@ -115,6 +115,16 @@ pub fn router(state: SharedState) -> Router {
         .route("/backups/status", get(backup_status))
         .route("/backups/run", post(backup_run))
         .route("/backups/drill", post(backup_drill))
+        .route(
+            "/agent/credentials",
+            get(agent::routes::get_credential)
+                .put(agent::routes::put_credential)
+                .delete(agent::routes::delete_credential),
+        )
+        .route(
+            "/agent/credentials/test",
+            post(agent::routes::test_credential),
+        )
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_bytes))
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -196,8 +196,9 @@ enum Cmd {
         cmd: AgentCmd,
     },
     /// Talk to Claude about a document. `texdojo chat "Tighten the abstract"`
-    /// starts an agent run in the linked document's agent session and follows it;
-    /// its changes wait for review (`texdojo review`).
+    /// starts an agent run in the linked document's agent session and follows it.
+    /// Each turn merges into main (pull to get it); with `--manual` turns wait on
+    /// the session branch for review (`texdojo review`).
     #[command(args_conflicts_with_subcommands = true)]
     Chat {
         #[command(subcommand)]
@@ -209,9 +210,15 @@ enum Cmd {
         doc: Option<String>,
         #[arg(long)]
         model: Option<String>,
-        /// Continue in this agent session.
+        /// Continue in this agent session (`new` starts a fresh one).
         #[arg(long)]
         session: Option<String>,
+        /// Effort: low, medium, high, xhigh or max.
+        #[arg(long)]
+        effort: Option<String>,
+        /// Keep Claude's turns on its branch for review instead of merging each into main.
+        #[arg(long)]
+        manual: bool,
         /// Start the run and return without following it.
         #[arg(long)]
         detach: bool,
@@ -1000,6 +1007,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             doc,
             model,
             session,
+            effort,
+            manual,
             detach,
         } => {
             let c = client(&cli)?;
@@ -1020,6 +1029,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                                 model: model.clone(),
                                 session: session.clone(),
                                 limits: None,
+                                effort: effort.clone(),
+                                accept: Some(if *manual {
+                                    texdojo_api::AcceptMode::Manual
+                                } else {
+                                    texdojo_api::AcceptMode::Auto
+                                }),
                             },
                         )
                         .await?;
@@ -1918,6 +1933,25 @@ async fn follow_run(c: &Client, run: &str, after: Option<u64>) -> Result<ExitCod
                 short(v["commit"].as_str().unwrap_or("")),
                 v["branch"].as_str().unwrap_or("")
             ),
+            "merge" => match v["status"].as_str().unwrap_or("") {
+                "merged" => eprintln!(
+                    "  · merged into main at {}",
+                    short(v["main"].as_str().unwrap_or(""))
+                ),
+                "conflict" => eprintln!(
+                    "  · conflicts with main in {}; the chat waits for review",
+                    v["paths"]
+                        .as_array()
+                        .map(|a| a
+                            .iter()
+                            .filter_map(|p| p.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", "))
+                        .unwrap_or_default()
+                ),
+                "deferred" => {}
+                s => eprintln!("  · merge: {s} {}", v["message"].as_str().unwrap_or("")),
+            },
             "build" => match v["status"].as_str().unwrap_or("") {
                 "started" => {}
                 s => eprintln!(
@@ -1949,7 +1983,7 @@ async fn follow_run(c: &Client, run: &str, after: Option<u64>) -> Result<ExitCod
                     format!(" ({status})")
                 };
                 eprintln!(
-                    "texdojo: run {}{usage}. Review with `texdojo review`.",
+                    "texdojo: run {}{usage}.",
                     v["status"].as_str().unwrap_or("?")
                 );
                 status = v["status"].as_str().unwrap_or("").to_string();

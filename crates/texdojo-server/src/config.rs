@@ -54,6 +54,8 @@ pub struct Config {
     pub session_idle: Duration,
     pub session_save_every: Duration,
     pub max_sessions: usize,
+    /// Room for a document's attached volumes, in MB (TEXDOJO_VOLUME_MB).
+    pub volume_mb: u64,
 
     /// Docker network package builds run on, and the allowlisting proxy on it.
     pub package_network: Option<String>,
@@ -96,6 +98,8 @@ pub struct AgentConfig {
     pub default_model: String,
     pub max_turns: u32,
     pub max_minutes: u64,
+    /// Default effort for runs (TEXDOJO_AGENT_EFFORT); the model's default when unset.
+    pub default_effort: Option<String>,
     /// Days to keep transcripts of ended runs; 0 keeps them forever.
     pub transcript_days: u64,
     /// Uncached input + cache writes + output tokens per run.
@@ -117,6 +121,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("default_model", &self.default_model)
             .field("max_turns", &self.max_turns)
             .field("max_minutes", &self.max_minutes)
+            .field("default_effort", &self.default_effort)
             .field("transcript_days", &self.transcript_days)
             .field("max_tokens", &self.max_tokens)
             .field("max_usd", &self.max_usd)
@@ -167,6 +172,7 @@ impl AgentConfig {
             default_model: var("TEXDOJO_AGENT_MODEL").unwrap_or_else(|| "claude-opus-5-5".into()),
             max_turns: num("TEXDOJO_AGENT_MAX_TURNS", 100)?,
             max_minutes: num("TEXDOJO_AGENT_MAX_MINUTES", 60)?,
+            default_effort: var("TEXDOJO_AGENT_EFFORT").filter(|e| !e.is_empty()),
             transcript_days: num("TEXDOJO_AGENT_TRANSCRIPT_DAYS", 90)?,
             max_tokens: num("TEXDOJO_AGENT_MAX_TOKENS", 2_000_000)?,
             max_usd: num("TEXDOJO_AGENT_MAX_USD", 10.0)?,
@@ -276,6 +282,7 @@ impl Config {
                 num::<u64>("TEXDOJO_SESSION_SAVE_MINS", 10)?.max(1) * 60,
             ),
             max_sessions: num("TEXDOJO_MAX_SESSIONS", 4)?,
+            volume_mb: num("TEXDOJO_VOLUME_MB", 1024)?,
             package_network: var("TEXDOJO_PACKAGE_NETWORK"),
             package_proxy: var("TEXDOJO_PACKAGE_PROXY"),
             ctan_repository: var("TEXDOJO_CTAN_REPOSITORY"),

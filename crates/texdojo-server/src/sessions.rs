@@ -142,6 +142,19 @@ pub async fn to_api(state: &SharedState, s: &SessionRow) -> Session {
         last_active_at: s.last_active_at.clone(),
         ended_at: s.ended_at.clone(),
         note: s.note.clone(),
+        agent: s.agent,
+        last_run: if s.agent {
+            sqlx::query_scalar(
+                "SELECT id FROM agent_runs WHERE session_id = ? ORDER BY started_at DESC LIMIT 1",
+            )
+            .bind(&s.id)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        },
     }
 }
 
@@ -163,21 +176,25 @@ fn install_helper(state: &SharedState) -> Result<()> {
 
 /// The caller's active session on `doc`, or a new one.
 pub async fn open(state: &SharedState, caller: &Caller, doc: &DocRow) -> ApiResult<SessionRow> {
-    open_with(state, caller, doc, false).await
+    open_with(state, caller, doc, false, false).await
 }
 
 /// Like `open`; an `agent` session runs Claude: its container joins the agent
-/// network and mounts the harness, and its branch always waits for review.
+/// network and mounts the harness. `fresh` opens a new session even when the
+/// caller already has one open on the document (a new chat).
 pub async fn open_with(
     state: &SharedState,
     caller: &Caller,
     doc: &DocRow,
     agent: bool,
+    fresh: bool,
 ) -> ApiResult<SessionRow> {
-    if let Some(s) = db::active_session_for(&state.db, &doc.id, &caller.id).await? {
-        if let Some(live) = state.sessions.get(&s.id) {
-            live.touch();
-            return Ok(s);
+    if !fresh {
+        if let Some(s) = db::active_session_for(&state.db, &doc.id, &caller.id).await? {
+            if let Some(live) = state.sessions.get(&s.id) {
+                live.touch();
+                return Ok(s);
+            }
         }
     }
     if db::count_active_sessions(&state.db).await? as usize >= state.cfg.max_sessions {
@@ -312,6 +329,7 @@ async fn start(state: &SharedState, s: &SessionRow, image: &str) -> Result<()> {
                 state.cfg.host_path(".texdojo/bin/texdojo"),
                 "/usr/local/bin/texdojo",
             ),
+            crate::volumes::mount(state, &s.document_id)?,
         ],
         vec!["sleep".into(), "infinity".into()],
     );
@@ -615,6 +633,146 @@ async fn merge_back(state: &SharedState, s: &SessionRow) -> Result<(SessionStatu
         docs::after_commit(state, &s.document_id, tip, &who).await?;
     }
     Ok((r.0, r.1))
+}
+
+/// What taking a session's branch into the main line after a turn did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnMerge {
+    /// Nothing new on the branch.
+    Nothing,
+    /// The main line now holds the turn, at `main`.
+    Merged { main: Oid, fast_forward: bool },
+    /// Main moved and Claude is mid-turn, so the merge waits for the turn's end.
+    Deferred,
+    /// The branch and the main line changed the same lines.
+    Conflict(Vec<String>),
+}
+
+/// Accept edits: takes an agent session's branch into the main line after a
+/// turn. Fast-forwards when main has not moved. Otherwise, when Claude is
+/// `idle`, it merges and brings the session's branch and working copy up to the
+/// merge, so the next turn starts from the current main line.
+pub async fn merge_turn(
+    state: &SharedState,
+    sid: &str,
+    idle: bool,
+    trailers: Vec<(String, String)>,
+) -> Result<TurnMerge> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    if s.status() != SessionStatus::Active {
+        return Ok(TurnMerge::Nothing);
+    }
+    let live = state.sessions.get(sid);
+    let _sg = match &live {
+        Some(l) => Some(l.lock.lock().await),
+        None => None,
+    };
+    let lock = state.doc_lock(&s.document_id);
+    let _g = lock.lock().await;
+    let identity = db::get_identity(&state.db, &s.identity_id)
+        .await?
+        .context("identity gone")?;
+    let who = identity.name.clone();
+    let mut author = Caller::from_row(&identity).author(state, Some(sid));
+    author.trailers.extend(trailers);
+    let bref = branch_ref(sid);
+    let work = session_dir(state, &s.document_id, sid).join("work");
+    let own = docs::owner_ids(state);
+    let msg = format!("Claude: merge chat {sid}");
+    let r = with_repo(
+        state,
+        &s.document_id,
+        move |repo| -> Result<(TurnMerge, Option<Oid>)> {
+            let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+            let head = gitrepo::head(repo)?.context("no main line")?;
+            if tip == head || gitrepo::is_ancestor(repo, tip, head)? {
+                return Ok((TurnMerge::Nothing, None));
+            }
+            if gitrepo::is_ancestor(repo, head, tip)? {
+                gitrepo::set_ref(repo, MAIN, Some(head), tip, "accept turn")?;
+                return Ok((
+                    TurnMerge::Merged {
+                        main: tip,
+                        fast_forward: true,
+                    },
+                    Some(tip),
+                ));
+            }
+            if !idle {
+                return Ok((TurnMerge::Deferred, None));
+            }
+            match gitrepo::merge_trees(repo, head, tip)? {
+                Ok(tree) => {
+                    let c =
+                        gitrepo::commit(repo, MAIN, Some(head), &[head, tip], tree, &author, &msg)?;
+                    gitrepo::set_ref(repo, &bref, Some(tip), c, "follow main")?;
+                    gitrepo::sync_dir(repo, tip, c, &work, own)?;
+                    Ok((
+                        TurnMerge::Merged {
+                            main: c,
+                            fast_forward: false,
+                        },
+                        Some(c),
+                    ))
+                }
+                Err(paths) => Ok((TurnMerge::Conflict(paths), None)),
+            }
+        },
+    )
+    .await?;
+    if let (TurnMerge::Merged { main, .. }, _) = &r {
+        let m = main.to_string();
+        sqlx::query("UPDATE sessions SET base = ?, last_commit = ? WHERE id = ?")
+            .bind(&m)
+            .bind(&m)
+            .bind(sid)
+            .execute(&state.db)
+            .await?;
+        docs::after_commit(state, &s.document_id, *main, &who).await?;
+    }
+    Ok(r.0)
+}
+
+/// After main changed under an idle agent session whose branch it already holds
+/// (say, a turn was undone), moves the branch and working copy to main.
+pub async fn follow_main(state: &SharedState, sid: &str) -> Result<bool> {
+    let Some(s) = db::get_session(&state.db, sid).await? else {
+        return Ok(false);
+    };
+    if s.status() != SessionStatus::Active {
+        return Ok(false);
+    }
+    let live = state.sessions.get(sid);
+    let _sg = match &live {
+        Some(l) => Some(l.lock.lock().await),
+        None => None,
+    };
+    let bref = branch_ref(sid);
+    let work = session_dir(state, &s.document_id, sid).join("work");
+    let own = docs::owner_ids(state);
+    let moved = with_repo(state, &s.document_id, move |repo| -> Result<Option<Oid>> {
+        let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+        let head = gitrepo::head(repo)?.context("no main line")?;
+        if tip == head || !gitrepo::is_ancestor(repo, tip, head)? {
+            return Ok(None);
+        }
+        gitrepo::set_ref(repo, &bref, Some(tip), head, "follow main")?;
+        gitrepo::sync_dir(repo, tip, head, &work, own)?;
+        Ok(Some(head))
+    })
+    .await?;
+    if let Some(h) = moved {
+        let m = h.to_string();
+        sqlx::query("UPDATE sessions SET base = ?, last_commit = ? WHERE id = ?")
+            .bind(&m)
+            .bind(&m)
+            .bind(sid)
+            .execute(&state.db)
+            .await?;
+    }
+    Ok(moved.is_some())
 }
 
 /// Owner review: merges a flagged branch into the main line (three-way), or reports conflicts.

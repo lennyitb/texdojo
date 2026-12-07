@@ -349,6 +349,12 @@ pub struct Session {
     pub last_active_at: String,
     pub ended_at: Option<String>,
     pub note: Option<String>,
+    /// Opened by a Claude run (a chat), not over SSH or the CLI.
+    #[serde(default)]
+    pub agent: bool,
+    /// The session's latest Claude run.
+    #[serde(default)]
+    pub last_run: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -538,11 +544,73 @@ pub struct StartRun {
     pub prompt: String,
     #[serde(default)]
     pub model: Option<String>,
-    /// Continue in this session (yours, on this document) instead of the current one.
+    /// Continue in this session (yours, on this document) instead of the current
+    /// one, or `"new"` for a fresh session (a new chat).
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
     pub limits: Option<RunLimits>,
+    /// `low`, `medium`, `high`, `xhigh` or `max`; the model's default when unset.
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Whether each turn merges into main on its own (default `auto`).
+    #[serde(default)]
+    pub accept: Option<AcceptMode>,
+}
+
+/// How a run's turns reach the main line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcceptMode {
+    /// Each turn merges into main when it ends (a conflict waits for review).
+    #[default]
+    Auto,
+    /// Turns stay on the session branch until the owner merges it.
+    Manual,
+}
+
+impl AcceptMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AcceptMode::Auto => "auto",
+            AcceptMode::Manual => "manual",
+        }
+    }
+    pub fn parse(s: &str) -> AcceptMode {
+        if s == "auto" {
+            AcceptMode::Auto
+        } else {
+            AcceptMode::Manual
+        }
+    }
+}
+
+/// `POST /agent/runs/{rid}/accept`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunAccept {
+    pub mode: AcceptMode,
+}
+
+/// A turn of a run: its commit, and where it went.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunTurn {
+    pub turn: u32,
+    pub commit: String,
+    /// `branch` (kept on the session branch), `merged`, `conflict` or `reverted`.
+    pub status: String,
+    /// The main-line commit that took it in (or reverted it).
+    pub main_commit: Option<String>,
+    pub at: String,
+}
+
+/// A read-only folder attached to a document (`/volumes/<name>` in its containers).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Volume {
+    pub name: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// Seconds since the last upload or heartbeat.
+    pub idle_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +714,10 @@ pub struct AgentRun {
     /// The agent identity its commits are authored by.
     pub agent: String,
     pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub accept: AcceptMode,
     pub status: RunStatus,
     pub prompt: String,
     pub turns: u32,
@@ -667,7 +739,10 @@ pub struct RunMessage {
 /// `POST /agent/runs/{rid}/model`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunModel {
-    pub model: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

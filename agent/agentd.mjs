@@ -4,7 +4,7 @@
 //
 //   stdin   {"type":"user","text":"..."}       a message (the first starts the run)
 //           {"type":"interrupt"}               stop the current turn, keep the run
-//           {"type":"model","model":"..."}     switch model
+//           {"type":"model","model":"...","effort":"..."}  switch model and/or effort
 //           {"type":"stop"}                    end the run after the current turn
 //   stdout  {"sdk":{...}}                      every Claude Agent SDK message, as-is
 //           {"agentd":{"event":"..."}}         ready | accepted | rejected | turn_end
@@ -64,6 +64,7 @@ const q = query({
   options: {
     cwd: '/work',
     model: cfg.model,
+    effort: cfg.effort || undefined,
     resume: cfg.resume || undefined,
     maxTurns: cfg.maxTurns || 100,
     maxBudgetUsd: cfg.maxBudgetUsd || undefined,
@@ -96,8 +97,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       }
       event('interrupted', { in_turn: inTurn });
     } else if (m.type === 'model') {
-      await q.setModel(m.model);
-      event('model', { model: m.model });
+      if (m.model) await q.setModel(m.model);
+      if (m.effort) await q.applyFlagSettings({ effortLevel: m.effort });
+      event('model', { model: m.model ?? null, effort: m.effort ?? null });
     } else if (m.type === 'stop') {
       if (inTurn) {
         interrupted = false;
@@ -111,7 +113,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   }
 }).on('close', close);
 
-event('ready', { model: cfg.model, resume: cfg.resume || null });
+event('ready', { model: cfg.model, effort: cfg.effort || null, resume: cfg.resume || null });
 let exitReason = 'done';
 try {
   for await (const msg of q) {

@@ -15,6 +15,7 @@ mod manifest;
 mod mirror;
 mod sessions;
 mod ssh;
+mod volumes;
 mod workspace;
 
 use std::collections::{HashMap, HashSet};
@@ -54,6 +55,8 @@ pub struct AppState {
     pub agent_http: reqwest::Client,
     /// Agent runs in progress.
     pub agent_runs: agent::runs::Runs,
+    /// When each attached volume was last kept alive.
+    pub volumes: volumes::Seen,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -165,6 +168,7 @@ async fn main() -> Result<()> {
         agent_grants: agent::Grants::default(),
         agent_http,
         agent_runs: agent::runs::Runs::default(),
+        volumes: volumes::Seen::default(),
     });
 
     if state.cfg.token.is_none() {
@@ -213,6 +217,7 @@ async fn main() -> Result<()> {
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(layers::sweeper(state.clone()));
     tokio::spawn(agent::runs::sweeper(state.clone()));
+    tokio::spawn(volumes::sweeper(state.clone()));
     if state.cfg.ssh_listen.is_some() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -302,6 +307,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         agent_grants: agent::Grants::default(),
         agent_http,
         agent_runs: agent::runs::Runs::default(),
+        volumes: volumes::Seen::default(),
     });
     (state, dir)
 }

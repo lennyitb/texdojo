@@ -216,7 +216,12 @@ pub async fn run_message(
     Json(m): Json<RunMessage>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     load_run(&state, &c, &rid).await?;
-    let queued = live(&state, &rid)?.message(&m.text)?;
+    let h = live(&state, &rid)?;
+    if h.idle() && h.auto_accept.load(std::sync::atomic::Ordering::SeqCst) {
+        // Between turns in accept-edits mode, catch up with main before Claude reads /work.
+        crate::sessions::follow_main(&state, &h.session_id).await?;
+    }
+    let queued = h.message(&m.text)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"queued": queued})),
@@ -250,11 +255,54 @@ pub async fn run_model(
     Json(m): Json<RunModel>,
 ) -> ApiResult<StatusCode> {
     load_run(&state, &c, &rid).await?;
-    if !runs::valid_model(&m.model) {
+    if m.model.as_deref().is_some_and(|x| !runs::valid_model(x)) {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "invalid model name"));
     }
-    live(&state, &rid)?.set_model(&m.model);
+    if m.effort.as_deref().is_some_and(|e| !runs::valid_effort(e)) {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "effort is one of low, medium, high, xhigh, max",
+        ));
+    }
+    if m.model.is_none() && m.effort.is_none() {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "give a model or an effort",
+        ));
+    }
+    live(&state, &rid)?.set_model(m.model.as_deref(), m.effort.as_deref());
     Ok(StatusCode::ACCEPTED)
+}
+
+pub async fn run_accept(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(rid): Path<String>,
+    Json(a): Json<texdojo_api::RunAccept>,
+) -> ApiResult<Json<AgentRun>> {
+    c.require_owner()?;
+    let r = load_run(&state, &c, &rid).await?;
+    runs::set_accept(&state, &r, a.mode).await?;
+    let r = runs::get_row(&state.db, &rid).await?.unwrap_or(r);
+    Ok(Json(runs::to_api(&state, &r).await?))
+}
+
+pub async fn run_turns(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(rid): Path<String>,
+) -> ApiResult<Json<Vec<texdojo_api::RunTurn>>> {
+    load_run(&state, &c, &rid).await?;
+    Ok(Json(runs::list_turns(&state, &rid).await?))
+}
+
+pub async fn turn_revert(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path((rid, turn)): Path<(String, u32)>,
+) -> ApiResult<Json<texdojo_api::RunTurn>> {
+    let r = load_run(&state, &c, &rid).await?;
+    Ok(Json(runs::revert_turn(&state, &c, &r, turn).await?))
 }
 
 #[derive(Deserialize, Default)]

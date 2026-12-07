@@ -22,6 +22,7 @@ Edit `.env`:
 | `TEXDOJO_CLASS_REPOS` | Git URLs of class repos baked into the image, e.g. `https://github.com/lennyitb/lennylab`. |
 | `TEXDOJO_BASE_IMAGE` | TeX Live image to build on. Pin a year tag to keep documents stable. |
 | `TEXDOJO_MAX_CONCURRENT`, `TEXDOJO_TIMEOUT_SECS`, `TEXDOJO_MEMORY_MB` | Compile limits. |
+| `TEXDOJO_VOLUME_MB` | Largest read-only folder the editor may attach to a document (1024). |
 | `TEXDOJO_PDF_KEEP` | PDFs kept per document besides tagged versions. Default 20. |
 | `TEXDOJO_SSH_PORT`, `TEXDOJO_SSH_HOST` | SSH gateway port on the host (2222) and the host name shown in connect lines. |
 | `TEXDOJO_SESSION_MEMORY_MB`, `TEXDOJO_SESSION_IDLE_MINS`, `TEXDOJO_MAX_SESSIONS` | Agent session limits. |

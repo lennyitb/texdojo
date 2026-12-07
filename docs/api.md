@@ -73,13 +73,16 @@ Builds of one document run one at a time (`409` while busy). While the compile i
 | DELETE | `/agent/credentials` | **owner.** Remove it |
 | POST | `/agent/credentials/test` | **owner.** Check the stored credential → `{"ok", "kind", "status", "message"}` |
 
-| POST | `/documents/{id}/agent/runs` | **owner.** Start a Claude run: `{"prompt", "model"?, "session"?, "limits"?: {"turns", "minutes", "tokens", "usd"}}` → 201 with the run. Opens (or reuses) the agent's session on the document; limits can only be lowered below the server's. Runs beyond `TEXDOJO_AGENT_MAX_RUNS` start as `queued` |
+| POST | `/documents/{id}/agent/runs` | **owner.** Start a Claude run: `{"prompt", "model"?, "effort"?, "accept"?, "session"?, "limits"?: {"turns", "minutes", "tokens", "usd"}}` → 201 with the run. `session` is an open agent session id, `"new"` for a fresh one (one chat = one session), or left out to reuse the agent's session. `effort` is `low`, `medium`, `high`, `xhigh` or `max` (default: `TEXDOJO_AGENT_EFFORT`, else the model's own). `accept` is `"auto"` (default: each turn merges into main) or `"manual"` (turns stay on the session branch). Limits can only be lowered below the server's. Runs beyond `TEXDOJO_AGENT_MAX_RUNS` start as `queued` |
 | GET | `/agent/runs?document=&status=&limit=` | Runs you can see, newest first. `status` takes a comma list |
-| GET | `/agent/runs/{rid}` | One run: `{"id", "document", "slug", "session", "requested_by", "agent", "model", "status", "prompt", "turns", "limits", "usage", "error", "started_at", "ended_at", "last_seq"}` |
+| GET | `/agent/runs/{rid}` | One run: `{"id", "document", "slug", "session", "requested_by", "agent", "model", "effort", "accept", "status", "prompt", "turns", "limits", "usage", "error", "started_at", "ended_at", "last_seq"}` |
 | GET | `/agent/runs/{rid}/events?after=<seq>` | The run's events from after `seq` (or `Last-Event-ID`), then live until `done`. ndjson, or SSE with `Accept: text/event-stream` |
 | POST | `/agent/runs/{rid}/messages` | `{"text"}`: steer. Joins the current turn if Claude is working → 202 `{"queued"}` |
 | POST | `/agent/runs/{rid}/interrupt` | End the current turn; the run stays open for the next message |
-| POST | `/agent/runs/{rid}/model` | `{"model"}`: switch model from the next request on |
+| POST | `/agent/runs/{rid}/model` | `{"model"?, "effort"?}`: switch model or effort from the next request on |
+| POST | `/agent/runs/{rid}/accept` | **owner.** `{"mode": "auto"\|"manual"}`. Switching to `auto` merges the turns waiting on the branch (`409` listing paths if they conflict with main) |
+| GET | `/agent/runs/{rid}/turns` | The run's turns: `[{"turn", "commit", "status": "branch"\|"merged"\|"conflict"\|"reverted", "main_commit", "at"}]` |
+| POST | `/agent/runs/{rid}/turns/{n}/revert` | **owner.** Undo a merged turn on main as a new commit (`409` when later changes touch the same lines). An idle chat follows main |
 | POST | `/agent/runs/{rid}/stop` | End the run. What Claude changed is committed first |
 | GET | `/agent/usage?since=` | Usage since an RFC 3339 time or `7d` (default 30 days): `{"since", "runs", "total", "by_requester", "by_document", "by_model"}`. Owners see everyone's |
 
@@ -94,6 +97,8 @@ Run events carry a sequence number, `{"seq", "type", ...}`:
 | `sdk` | `{"message"}`: a Claude Agent SDK message as-is (assistant text, tool calls, tool results, results) |
 | `turn_end` | `{"subtype", "interrupted", "idle"}` |
 | `commit` | `{"commit", "branch", "message"}`: the turn's work, committed on the session branch |
+| `merge` | `{"status": "merged", "main", "fast_forward", "turns"}`, `{"status": "conflict", "paths"}`, `{"status": "deferred"}` (Claude is still working; merged after the turn), or `{"status": "error", "message"}` |
+| `revert` | `{"turn", "main"}`: a turn was undone on main |
 | `build` | `{"status": "started"\|"ok"\|"failed"\|"timeout"\|"error"\|"skipped", "build_id", "commit", ...}` |
 | `usage` | Usage so far |
 | `limit` | `{"limit": "turns"\|"minutes"\|"tokens"\|"dollars"}` |
@@ -101,7 +106,21 @@ Run events carry a sequence number, `{"seq", "type", ...}`:
 | `stderr`, `error` | `{"text"}` / `{"message"}` |
 | `done` | `{"status", "limit"}`: the last event |
 
+In accept-edits mode (`"accept": "auto"`) each turn's commit merges into main right away: a fast-forward when main hasn't moved, else a merge commit, after which the session's `/work` is updated in place. Before each turn the chat also catches up with main, so Claude sees the owner's latest edits. Agent sessions still end in `review` if anything is left unmerged.
+
 Agent containers don't call these. They reach only the model gateway (port 8790 on the internal `texdojo-agents` network), which accepts `POST /v1/messages` and `/v1/messages/count_tokens` with a per-run placeholder token and forwards them with the real credential.
+
+## Volumes
+
+A volume is a local folder the editor attaches read-only to a document. Every session and build container of the document sees it at `/volumes/<name>`. Volumes are never committed, and one with no upload or heartbeat for 3 minutes is ejected. A failed build whose log names an ejected volume says so.
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/documents/{id}/volumes` | `[{"name", "files", "bytes", "idle_secs"}]` |
+| PUT | `/documents/{id}/volumes/{name}` | **owner.** Attach or replace: body is a gzipped tarball of the folder (`TEXDOJO_VOLUME_MB` cap, hidden files and `node_modules` skipped) |
+| PATCH | `/documents/{id}/volumes/{name}` | **owner.** Changed files as a gzipped tarball; a `.texdojo-deleted` JSON list in it removes paths |
+| DELETE | `/documents/{id}/volumes/{name}` | **owner.** Eject |
+| POST | `/documents/{id}/volumes/heartbeat` | **owner.** Keep all of the document's volumes attached |
 
 ## Server
 

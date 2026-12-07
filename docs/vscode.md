@@ -53,18 +53,27 @@ Use the absolute path to `texdojo`: VS Code started from the Dock doesn't always
 
 ## How it maps
 
-- **Project root** is the folder of the root `.tex` file (LaTeX Workshop resolves `% !TEX root`). Everything under it is synced except dotfiles, `.gitignore`d files, anything in a `.texdojoignore` file, build output, and files over 100 MB.
-- **Environment:** the first build creates one on the server and saves its id in `.texdojo/env.json` (which ignores itself in git). Later builds reuse it, so latexmk only reruns what changed.
-- **Engine:** LuaLaTeX by default. `texdojo build --engine pdflatex main.tex` switches it, and the environment remembers.
+- **Project root** is the folder of the root `.tex` file (LaTeX Workshop resolves `% !TEX root`). Everything under it is synced except dotfiles, `.gitignore`d files, anything in a `.texdojoignore` file, build output, `*.theirs` conflict copies, and files over 100 MB.
+- **Document:** the first build creates a document on the server and saves its id in `.texdojo/env.json` (which ignores itself in git). Or start with `texdojo new "Title"` / `texdojo clone <slug>`.
+- **Versions:** every build first pushes your changes as one new version (a git commit on the server), then compiles exactly that version. `texdojo build -m "message"` names it.
+- **Someone else changed it** (another machine, or an agent's merged session): the push stops and asks for `texdojo pull`. Pull brings in their changes; a file changed on both sides keeps yours and puts theirs next to it as `<file>.theirs`. Resolve, delete the `.theirs` file, and build again.
+- **Engine:** LuaLaTeX by default. `texdojo build --engine pdflatex main.tex` switches it, and the document remembers.
 - **`latexmkrc`** files are ignored on the server (they are Perl and would bypass shell-escape limits). Things like lennylab's `$pdf_mode = 4` are covered by the engine setting.
 
 ## Other commands
 
 ```sh
-texdojo sync main.tex                         # upload without compiling
-texdojo exec main.tex -- kpsewhich lennylab.cls
-texdojo exec main.tex -- latexmk -C           # clean build output on the server
-texdojo envs                                  # list environments
-texdojo destroy                               # delete this folder's environment
+texdojo push -m "Draft 2"                     # new version without compiling
+texdojo pull                                  # bring in server changes
+texdojo log                                   # history, with authors, tags and build results
+texdojo diff HEAD~1                           # what changed
+texdojo tag submitted                         # name the head
+texdojo restore submitted && texdojo pull     # new version with an old version's files
+texdojo open --rev submitted                  # download and open that version's PDF
+texdojo ls -q report --tag physics            # find documents
+texdojo exec -- kpsewhich lennylab.cls        # run a TeX tool against the head
+texdojo archive                               # hide this document from the list
 texdojo classes sync                          # rebuild the image with the latest class repos
 ```
+
+Agents, sessions, review and `texdojo.toml` packages: see [agents.md](agents.md).

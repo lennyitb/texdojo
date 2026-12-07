@@ -104,6 +104,25 @@ impl Client {
         Ok(Self::check(resp).await?.json().await?)
     }
 
+    pub async fn get_text(&self, path: &str) -> Result<String> {
+        let resp = self
+            .req(Method::GET, path)
+            .send()
+            .await
+            .with_context(|| self.unreachable())?;
+        Ok(Self::check(resp).await?.text().await?)
+    }
+
+    /// POSTs with no body.
+    pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .req(Method::POST, path)
+            .send()
+            .await
+            .with_context(|| self.unreachable())?;
+        Ok(Self::check(resp).await?.json().await?)
+    }
+
     /// Fetches a file; `None` on 404.
     pub async fn get_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let resp = self
@@ -158,6 +177,16 @@ impl Client {
                         })
                     }
                     Event::Error { message } => bail!("server: {message}"),
+                    Event::Started {
+                        build_id: _,
+                        commit,
+                    } => {
+                        let _ = writeln!(
+                            err,
+                            "texdojo: compiling {}",
+                            &commit[..commit.len().min(10)]
+                        );
+                    }
                 }
             }
         }
@@ -183,6 +212,11 @@ impl std::fmt::Display for HttpError {
 }
 
 impl std::error::Error for HttpError {}
+
+pub fn is_status(e: &anyhow::Error, status: StatusCode) -> bool {
+    e.downcast_ref::<HttpError>()
+        .is_some_and(|h| h.status == status)
+}
 
 pub fn is_not_found(e: &anyhow::Error) -> bool {
     e.downcast_ref::<HttpError>()

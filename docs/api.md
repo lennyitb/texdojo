@@ -1,33 +1,88 @@
 # HTTP API
 
-All paths are under the base path (e.g. `/texdojo`). Every route except `/healthz` needs `Authorization: Bearer <token>`. Errors are JSON: `{"error": "..."}`.
+All paths are under the base path (e.g. `/texdojo`). Every route except `/healthz` needs `Authorization: Bearer <token>`: the owner's `TEXDOJO_TOKEN`, or an agent token (`tdj_...`) made with `texdojo agent add`. Errors are JSON: `{"error": "..."}`.
+
+Agents only see the documents in their scope (others answer `404`). Routes marked **owner** answer `403` to agents. `{id}` accepts a document's id or its slug. Revisions (`rev`, `from`, `to`) accept a commit, a short commit, a tag, `main` or `HEAD`, and `~N` suffixes.
+
+## Documents
 
 | Method | Path | Does |
 |---|---|---|
-| GET | `/healthz` | `{"ok": true, "version": "..."}` (no auth) |
-| POST | `/envs` | Create an environment. Body: `{"name", "engine"?, "main"?}`; engine is `lualatex` (default), `xelatex` or `pdflatex`; main defaults to `main.tex`. |
-| GET | `/envs` | List environments |
-| GET | `/envs/{id}` | Show one |
-| DELETE | `/envs/{id}` | Destroy it and its files |
-| GET | `/envs/{id}/files` | Manifest: `{"files": {"path": "sha256", ...}}` |
-| PUT | `/envs/{id}/files` | Upload a gzipped tarball of files (regular files only, relative paths) |
-| DELETE | `/envs/{id}/files` | Delete files. Body: `{"paths": [...]}` |
-| POST | `/envs/{id}/compile` | Run latexmk in a fresh container. Body (optional): `{"main"?, "engine"?}`, which also updates the environment. Streams events. |
-| POST | `/envs/{id}/exec` | Run an allowed program in a fresh container. Body: `{"cmd": ["kpsewhich", "lennylab.cls"]}`. Streams events. |
-| GET | `/envs/{id}/output/{path}` | Fetch a file from the workspace (PDF, log, SyncTeX, ...) |
-| GET | `/image` | Compile image state: `{"image", "present", "id", "created", "building", "class_repos"}` |
-| POST | `/classes/sync` | Rebuild the compile image (re-clones class repos). Streams events. |
+| GET | `/healthz` | `{"ok", "version"}` (no auth) |
+| GET | `/whoami` | `{"id", "name", "kind", "documents", "ssh"}` |
+| GET | `/documents` | List. Query: `q` (title/slug search), `tag`, `editor` (last editor's name), `archived=true` |
+| POST | `/documents` | **owner.** Create. Body: `{"title", "slug"?, "engine"?, "main"?, "tags"?, "template"?}`; template is `article` (default), `empty`, or another document to copy |
+| GET | `/documents/{id}` | One document: head commit, tags, last edit and editor, last build and last good build, shell-escape state, SSH line |
+| PATCH | `/documents/{id}` | **owner.** `{"title"?, "slug"?, "tags"?, "engine"?, "main"?, "archived"?}` |
+| DELETE | `/documents/{id}?confirm=<slug>` | **owner.** Delete for good. Only archived documents |
+| GET | `/documents/{id}/files?rev=` | `{"commit", "files": {"path": "<git blob id>"}}` |
+| PUT | `/documents/{id}/files` | **owner.** Sync: a gzipped tarball whose first entry is `.texdojo/sync.json` = `{"base", "delete": [...], "message"?}`, then the changed files. Makes one commit. `409` if `base` isn't the current head (pull first) |
+| GET | `/documents/{id}/archive?rev=` | The files of a version as `.tar.gz` |
+| GET | `/documents/{id}/versions?limit=&author=&rev=` | History: `[{"commit", "parents", "author", "agent", "session", "message", "time", "tags", "build"}]` |
+| GET | `/documents/{id}/diff?from=&to=` | Unified diff (text) |
+| POST | `/documents/{id}/tags` | **owner.** `{"name", "rev"?}` |
+| POST | `/documents/{id}/restore` | **owner.** `{"rev"}`: new commit with that version's files |
 
-Busy environments (a compile, exec or upload in progress) answer `409`. While the compile image is missing or building, compile and exec answer `503`.
+## Builds
+
+| Method | Path | Does |
+|---|---|---|
+| POST | `/documents/{id}/builds` | Compile a version. Body (optional): `{"rev"?, "main"?, "engine"?}`. Streams events |
+| GET | `/documents/{id}/builds` | Recent builds: commit, status (`running`, `ok`, `failed`, `timeout`, `error`), time, warnings, whether a PDF is kept |
+| GET | `/documents/{id}/pdf?rev=` | The kept PDF of a version (tags and the last `TEXDOJO_PDF_KEEP` builds keep theirs) |
+| GET | `/documents/{id}/output/{path}` | A file from the latest build's output folder (log, SyncTeX, aux) |
+| POST | `/documents/{id}/exec` | Run an allowed program (`TEXDOJO_EXEC_ALLOW`) against the head, read-only. Body: `{"cmd": [...]}`. Streams events |
+| POST | `/documents/{id}/approve` | **owner.** `{"approve": true\|false}` (default true): approve or revoke the shell escape `texdojo.toml` asks for |
+| GET | `/documents/{id}/deps` | Packages in the head's `texdojo.toml`, the layer image and whether it's built |
+| POST | `/documents/{id}/deps/apply` | Build the package layer now. Streams events |
+
+Builds of one document run one at a time (`409` while busy). While the compile image is missing or building, builds answer `503`.
+
+## Agent sessions
+
+| Method | Path | Does |
+|---|---|---|
+| POST | `/documents/{id}/sessions` | Open (or reuse) the caller's session: a working copy on branch `session/<sid>` in its own container |
+| GET | `/documents/{id}/sessions` | Sessions of a document |
+| GET | `/sessions?status=` | Sessions you can see (`active`, `review`, `merged`, `closed`) |
+| GET | `/sessions/{sid}` | One session |
+| POST | `/sessions/{sid}/exec` | Run a command in the session container. Body: `{"cmd": [...]}`. Streams events |
+| PUT | `/sessions/{sid}/files` | Upload a gzipped tarball into the working copy |
+| GET | `/sessions/{sid}/archive` | The working copy as `.tar.gz` |
+| POST | `/sessions/{sid}/save` | `{"message"?}`: commit the working copy on the session branch |
+| POST | `/sessions/{sid}/end` | Save, merge back (fast-forward when main hasn't moved, else status `review`), remove the container |
+| POST | `/sessions/{sid}/merge` | **owner.** Merge a `review` branch into main (`409` listing conflicting paths) |
+| POST | `/sessions/{sid}/discard` | **owner.** Drop a session branch |
+
+## Identities and keys (owner)
+
+| Method | Path | Does |
+|---|---|---|
+| GET/POST | `/identities` | List; create an agent `{"name", "documents": ["slug" or "*"], "ssh_key"?}` → `{"identity", "token"}` (the token is shown once) |
+| PATCH/DELETE | `/identities/{id}` | Change its documents; delete it (its sessions end) |
+| POST | `/identities/{id}/token` | New token (the old one stops working) |
+| GET/POST | `/keys` | List; add `{"public_key": "<OpenSSH public key>", "identity"?}` |
+| DELETE | `/keys/{fingerprint}` | Remove a key |
+
+## Server
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/image` | Compile image state |
+| POST | `/classes/sync` | **owner.** Rebuild the compile image (re-clones class repos). Streams events |
+| GET | `/packages/usage` | Which extra packages documents use, and the layer images on disk |
+| GET | `/backups/status` | Snapshot and mirror state, with `warnings` (no good snapshot in 36 hours, failed drill, mirror behind) |
+| POST | `/backups/run`, `/backups/drill` | **owner.** Snapshot now; restore the latest snapshot into scratch space and verify it. Stream events |
 
 ## Streamed events
 
 Streaming routes answer `application/x-ndjson`: one JSON object per line.
 
 ```json
+{"type":"started","build_id":"...","commit":"..."}
 {"type":"log","stream":"stdout","text":"Latexmk: applying rule 'lualatex'...\n"}
 {"type":"done","exit_code":0,"timed_out":false,"elapsed_ms":1234}
 {"type":"error","message":"..."}
 ```
 
-`exit_code` is `null` when the run was killed at the time limit. The workspace is mounted at `/work` in containers, so SyncTeX and log paths start with `/work/`.
+`exit_code` is `null` when the run was killed at the time limit. Builds see the version's files read-only at `/work` and write to `/build`, so SyncTeX and log paths start with `/work/` (the CLI rewrites them to local paths).

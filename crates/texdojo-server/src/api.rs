@@ -5,42 +5,49 @@ use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
 use bollard::container::LogOutput;
 use futures_util::StreamExt;
-use subtle::ConstantTimeEq;
+use serde::Deserialize;
 use texdojo_api::{
-    safe_rel_path, ApiError, CompileRequest, CreateEnv, DeleteFiles, Env, Event, ExecRequest,
-    Health, ImageInfo, Manifest, Stream, SyncResult, NDJSON,
+    AddKey, ApiError, BuildRequest, CreateDocument, CreateIdentity, DepsStatus, Document,
+    EndResult, Event, ExecRequest, FileList, Health, Identity, IdentityCreated, IdentityKind,
+    ImageInfo, RestoreRequest, SaveRequest, SaveResult, SessionStatus, Stream, TagRequest,
+    UpdateDocument, UpdateIdentity, Version, WhoAmI, NDJSON,
 };
-use texdojo_runner::{compile_command, RunSpec};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
-use crate::workspace::{self, Owner};
-use crate::{db, image, SharedState};
+use crate::auth::{self, Caller};
+use crate::db::{self, DocRow};
+use crate::docs::{self, with_repo};
+use crate::manifest::{self, Manifest};
+use crate::{backup, builds, gitrepo, image, layers, sessions, SharedState};
 
 pub struct AppError(StatusCode, String);
 
 impl AppError {
-    fn new(code: StatusCode, msg: impl Into<String>) -> Self {
+    pub fn new(code: StatusCode, msg: impl Into<String>) -> Self {
         AppError(code, msg.into())
     }
-    fn not_found() -> Self {
-        Self::new(StatusCode::NOT_FOUND, "no such environment")
+    pub fn not_found() -> Self {
+        Self::new(StatusCode::NOT_FOUND, "no such document")
     }
-    fn busy() -> Self {
+    pub fn busy() -> Self {
         Self::new(
             StatusCode::CONFLICT,
-            "this environment is busy with another compile or sync",
+            "this document is busy with another compile",
         )
+    }
+    pub fn message(&self) -> &str {
+        &self.1
     }
 }
 
@@ -58,23 +65,61 @@ impl IntoResponse for AppError {
     }
 }
 
-type ApiResult<T> = Result<T, AppError>;
+pub type ApiResult<T> = Result<T, AppError>;
 
 pub fn router(state: SharedState) -> Router {
     let protected = Router::new()
-        .route("/envs", post(create_env).get(list_envs))
-        .route("/envs/{id}", get(get_env).delete(delete_env))
+        .route("/whoami", get(whoami))
+        .route("/documents", post(create_doc).get(list_docs))
         .route(
-            "/envs/{id}/files",
-            get(get_manifest).put(put_files).delete(delete_files),
+            "/documents/{id}",
+            get(get_doc).patch(update_doc).delete(delete_doc),
         )
-        .route("/envs/{id}/compile", post(compile))
-        .route("/envs/{id}/exec", post(exec))
-        .route("/envs/{id}/output/{*path}", get(get_output))
+        .route("/documents/{id}/files", get(list_files).put(put_files))
+        .route("/documents/{id}/archive", get(archive))
+        .route("/documents/{id}/versions", get(versions))
+        .route("/documents/{id}/diff", get(diff))
+        .route("/documents/{id}/tags", post(tag))
+        .route("/documents/{id}/restore", post(restore))
+        .route("/documents/{id}/builds", post(build).get(list_builds))
+        .route("/documents/{id}/pdf", get(pdf))
+        .route("/documents/{id}/output/{*path}", get(get_output))
+        .route("/documents/{id}/exec", post(exec))
+        .route("/documents/{id}/approve", post(approve))
+        .route("/documents/{id}/deps", get(deps_status))
+        .route("/documents/{id}/deps/apply", post(deps_apply))
+        .route(
+            "/documents/{id}/sessions",
+            post(open_session).get(doc_sessions),
+        )
+        .route("/sessions", get(list_sessions))
+        .route("/sessions/{sid}", get(get_session))
+        .route("/sessions/{sid}/exec", post(session_exec))
+        .route("/sessions/{sid}/save", post(session_save))
+        .route("/sessions/{sid}/files", axum::routing::put(session_upload))
+        .route("/sessions/{sid}/archive", get(session_archive))
+        .route("/sessions/{sid}/end", post(session_end))
+        .route("/sessions/{sid}/merge", post(session_merge))
+        .route("/sessions/{sid}/discard", post(session_discard))
+        .route("/identities", get(list_identities).post(create_identity))
+        .route(
+            "/identities/{id}",
+            axum::routing::patch(update_identity).delete(delete_identity),
+        )
+        .route("/identities/{id}/token", post(rotate_token))
+        .route("/keys", get(list_keys).post(add_key))
+        .route("/keys/{fp}", delete(delete_key))
+        .route("/packages/usage", get(package_usage))
         .route("/image", get(image_status))
         .route("/classes/sync", post(classes_sync))
+        .route("/backups/status", get(backup_status))
+        .route("/backups/run", post(backup_run))
+        .route("/backups/drill", post(backup_drill))
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_bytes))
-        .layer(middleware::from_fn_with_state(state.clone(), auth));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::middleware,
+        ));
 
     let api = Router::new()
         .route("/healthz", get(health))
@@ -89,23 +134,6 @@ pub fn router(state: SharedState) -> Router {
     app.layer(TraceLayer::new_for_http())
 }
 
-async fn auth(State(state): State<SharedState>, req: Request, next: Next) -> Response {
-    let Some(token) = &state.cfg.token else {
-        return next.run(req).await;
-    };
-    let given = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if bool::from(given.as_bytes().ct_eq(token.as_bytes())) {
-        next.run(req).await
-    } else {
-        AppError::new(StatusCode::UNAUTHORIZED, "missing or wrong bearer token").into_response()
-    }
-}
-
 async fn health() -> Json<Health> {
     Json(Health {
         ok: true,
@@ -113,160 +141,477 @@ async fn health() -> Json<Health> {
     })
 }
 
-fn owner(state: &SharedState) -> Owner {
-    Owner(state.cfg.run_ids())
+async fn whoami(State(state): State<SharedState>, Extension(c): Extension<Caller>) -> Json<WhoAmI> {
+    Json(WhoAmI {
+        identity: c.id.clone(),
+        name: c.name.clone(),
+        kind: c.kind,
+        ssh: state.cfg.ssh_public_host.as_ref().map(|h| {
+            format!(
+                "{h}:{} (host key {})",
+                state.cfg.ssh_public_port,
+                crate::ssh::host_fingerprint(&state).unwrap_or_else(|| "not created yet".into())
+            )
+        }),
+    })
 }
 
-fn check_id(id: &str) -> ApiResult<()> {
-    if id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()) {
-        Ok(())
-    } else {
-        Err(AppError::not_found())
-    }
+fn bad(e: impl std::fmt::Display) -> AppError {
+    AppError::new(StatusCode::BAD_REQUEST, e.to_string())
 }
 
-async fn load_env(state: &SharedState, id: &str) -> ApiResult<Env> {
-    check_id(id)?;
-    db::get(&state.db, id)
-        .await?
-        .ok_or_else(AppError::not_found)
+// ---------------------------------------------------------------- documents
+
+#[derive(Deserialize, Default)]
+struct ListQuery {
+    q: Option<String>,
+    tag: Option<String>,
+    editor: Option<String>,
+    #[serde(default)]
+    archived: bool,
 }
 
-fn check_main(main: &str) -> ApiResult<()> {
-    if safe_rel_path(main).is_none() || !main.ends_with(".tex") {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            format!("main file must be a relative .tex path, got {main:?}"),
-        ));
-    }
-    Ok(())
-}
-
-async fn create_env(
+async fn list_docs(
     State(state): State<SharedState>,
-    Json(req): Json<CreateEnv>,
-) -> ApiResult<(StatusCode, Json<Env>)> {
-    let main = req.main.unwrap_or_else(|| "main.tex".into());
-    check_main(&main)?;
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 200 {
-        return Err(AppError::new(
-            StatusCode::BAD_REQUEST,
-            "name must be 1-200 characters",
-        ));
+    Extension(c): Extension<Caller>,
+    Query(q): Query<ListQuery>,
+) -> ApiResult<Json<Vec<Document>>> {
+    let needle = q.q.as_deref().map(str::to_lowercase);
+    let mut out = Vec::new();
+    for d in db::list_documents(&state.db, q.archived).await? {
+        if !c.may_open(&d) {
+            continue;
+        }
+        if let Some(n) = &needle {
+            if !d.title.to_lowercase().contains(n) && !d.slug.contains(n.as_str()) {
+                continue;
+            }
+        }
+        if let Some(t) = &q.tag {
+            if !d.tags().iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                continue;
+            }
+        }
+        if let Some(e) = &q.editor {
+            if d.last_editor.as_deref() != Some(e.as_str()) {
+                continue;
+            }
+        }
+        out.push(docs::to_api(&state, &d).await?);
     }
-    let env = Env {
-        id: uuid::Uuid::new_v4().simple().to_string(),
-        name: name.to_string(),
-        engine: req.engine.unwrap_or_default(),
-        main,
-        created_at: db::now(),
-        last_compiled_at: None,
-        last_exit_code: None,
-    };
-    workspace::create_dir(&state.cfg.env_dir(&env.id), owner(&state))?;
-    db::insert(&state.db, &env).await?;
-    Ok((StatusCode::CREATED, Json(env)))
+    Ok(Json(out))
 }
 
-async fn list_envs(State(state): State<SharedState>) -> ApiResult<Json<Vec<Env>>> {
-    Ok(Json(db::list(&state.db).await?))
-}
-
-async fn get_env(State(state): State<SharedState>, Path(id): Path<String>) -> ApiResult<Json<Env>> {
-    Ok(Json(load_env(&state, &id).await?))
-}
-
-async fn delete_env(
+async fn create_doc(
     State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Json(req): Json<CreateDocument>,
+) -> ApiResult<(StatusCode, Json<Document>)> {
+    let d = docs::create(&state, &c, req).await?;
+    Ok((StatusCode::CREATED, Json(docs::to_api(&state, &d).await?)))
+}
+
+async fn get_doc(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
     Path(id): Path<String>,
+) -> ApiResult<Json<Document>> {
+    let d = docs::load(&state, &c, &id).await?;
+    Ok(Json(docs::to_api(&state, &d).await?))
+}
+
+async fn update_doc(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateDocument>,
+) -> ApiResult<Json<Document>> {
+    c.require_owner()?;
+    let mut d = docs::load(&state, &c, &id).await?;
+    if let Some(t) = req.title {
+        let t = t.trim().to_string();
+        if t.is_empty() || t.len() > 200 {
+            return Err(bad("title must be 1-200 characters"));
+        }
+        d.title = t;
+    }
+    if let Some(tags) = req.tags {
+        let tags: Vec<String> = tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tags.len() > 30 || tags.iter().any(|t| t.len() > 40 || t.contains(',')) {
+            return Err(bad("at most 30 tags of up to 40 characters, no commas"));
+        }
+        d.tags = db::tags_json(&tags);
+    }
+    if let Some(e) = req.engine {
+        d.engine = e.as_str().into();
+    }
+    if let Some(m) = req.main {
+        docs::check_main(&m)?;
+        d.main = m;
+    }
+    if let Some(a) = req.archived {
+        d.archived = a;
+    }
+    db::update_meta(&state.db, &d).await?;
+    let d = docs::load(&state, &c, &id).await?;
+    Ok(Json(docs::to_api(&state, &d).await?))
+}
+
+#[derive(Deserialize)]
+struct DeleteQuery {
+    confirm: Option<String>,
+}
+
+async fn delete_doc(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<DeleteQuery>,
 ) -> ApiResult<StatusCode> {
-    load_env(&state, &id).await?;
-    let _busy = state.try_busy(&id).ok_or_else(AppError::busy)?;
-    let dir = state.cfg.env_dir(&id);
+    c.require_owner()?;
+    let d = docs::load(&state, &c, &id).await?;
+    if !d.archived {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "archive the document first; deleting is a separate step",
+        ));
+    }
+    if q.confirm.as_deref() != Some(d.slug.as_str()) {
+        return Err(bad(format!("confirm with ?confirm={}", d.slug)));
+    }
+    if !db::list_sessions(&state.db, Some(&d.id), &[SessionStatus::Active])
+        .await?
+        .is_empty()
+    {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "end the document's sessions first",
+        ));
+    }
+    let _busy = state.try_busy(&d.id).ok_or_else(AppError::busy)?;
+    let dir = state.cfg.doc_dir(&d.id);
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     })
     .await??;
-    db::delete(&state.db, &id).await?;
+    db::delete_document(&state.db, &d.id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_manifest(
+#[derive(Deserialize, Default)]
+struct RevQuery {
+    rev: Option<String>,
+}
+
+async fn list_files(
     State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
     Path(id): Path<String>,
-) -> ApiResult<Json<Manifest>> {
-    load_env(&state, &id).await?;
-    let dir = state.cfg.env_dir(&id);
-    Ok(Json(
-        tokio::task::spawn_blocking(move || workspace::manifest(&dir)).await??,
-    ))
+    Query(q): Query<RevQuery>,
+) -> ApiResult<Json<FileList>> {
+    let d = docs::load(&state, &c, &id).await?;
+    let list = with_repo(&state, &d.id, move |repo| {
+        let commit = match q.rev {
+            Some(r) => Some(gitrepo::resolve(repo, &r)?),
+            None => gitrepo::head(repo)?,
+        };
+        Ok(FileList {
+            commit: commit.map(|c| c.to_string()),
+            files: gitrepo::list_files(repo, commit)?,
+        })
+    })
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?;
+    Ok(Json(list))
 }
 
 async fn put_files(
     State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
     Path(id): Path<String>,
     body: Bytes,
-) -> ApiResult<Json<SyncResult>> {
-    load_env(&state, &id).await?;
-    let busy = state.try_busy(&id).ok_or_else(AppError::busy)?;
-    let dir = state.cfg.env_dir(&id);
-    let own = owner(&state);
-    let written = tokio::task::spawn_blocking(move || {
-        let _busy = busy;
-        workspace::extract(&dir, &body[..], own)
+) -> ApiResult<Json<texdojo_api::SyncResult>> {
+    let d = docs::load(&state, &c, &id).await?;
+    Ok(Json(docs::sync(&state, &c, &d, body).await?))
+}
+
+async fn archive(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<RevQuery>,
+) -> ApiResult<Response> {
+    let d = docs::load(&state, &c, &id).await?;
+    let (commit, data) = with_repo(&state, &d.id, move |repo| {
+        let commit = match q.rev {
+            Some(r) => gitrepo::resolve(repo, &r)?,
+            None => gitrepo::head(repo)?.ok_or_else(|| anyhow::anyhow!("no commits"))?,
+        };
+        Ok((commit, gitrepo::archive(repo, commit)?))
     })
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/gzip".to_string()),
+            (
+                header::HeaderName::from_static("x-texdojo-commit"),
+                commit.to_string(),
+            ),
+        ],
+        data,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize, Default)]
+struct VersionsQuery {
+    limit: Option<usize>,
+    author: Option<String>,
+    rev: Option<String>,
+}
+
+async fn versions(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<VersionsQuery>,
+) -> ApiResult<Json<Vec<Version>>> {
+    let d = docs::load(&state, &c, &id).await?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 1000);
+    let author = q.author.clone();
+    let (log, tags) = with_repo(&state, &d.id, move |repo| {
+        let from = match q.rev {
+            Some(r) => Some(gitrepo::resolve(repo, &r)?),
+            None => gitrepo::head(repo)?,
+        };
+        let Some(from) = from else {
+            return Ok((vec![], Default::default()));
+        };
+        // Walk further when filtering, so the filter still finds up to `limit` matches.
+        let walk = if author.is_some() { limit * 20 } else { limit };
+        Ok((gitrepo::log(repo, from, walk)?, gitrepo::tags(repo)?))
+    })
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?;
+    let builds = db::list_builds(&state.db, &d.id, 2000).await?;
+    let mut out = Vec::new();
+    for ci in log {
+        let agent = ci.trailers.get("Agent").cloned();
+        if let Some(a) = &q.author {
+            if &ci.author != a && agent.as_deref() != Some(a.as_str()) {
+                continue;
+            }
+        }
+        let b = builds.iter().find(|b| b.commit_sha == ci.id);
+        let oid = git2::Oid::from_str(&ci.id)?;
+        out.push(Version {
+            commit: ci.id.clone(),
+            parents: ci.parents,
+            author: ci.author,
+            agent,
+            session: ci.trailers.get("Session").cloned(),
+            message: ci
+                .message
+                .split("\n\n")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            time: db::rfc3339(ci.time),
+            tags: tags.get(&oid).cloned().unwrap_or_default(),
+            build: b.map(|b| b.status()),
+            has_pdf: builds
+                .iter()
+                .any(|b| b.commit_sha == ci.id && b.pdf_path.is_some()),
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+async fn diff(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<DiffQuery>,
+) -> ApiResult<Response> {
+    let d = docs::load(&state, &c, &id).await?;
+    let text = with_repo(&state, &d.id, move |repo| {
+        let to = match q.to {
+            Some(r) => gitrepo::resolve(repo, &r)?,
+            None => gitrepo::head(repo)?.ok_or_else(|| anyhow::anyhow!("no commits"))?,
+        };
+        let from = match q.from {
+            Some(r) => Some(gitrepo::resolve(repo, &r)?),
+            None => repo.find_commit(to)?.parent_ids().next(),
+        };
+        gitrepo::diff(repo, from, to)
+    })
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+}
+
+async fn tag(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<TagRequest>,
+) -> ApiResult<Json<Version>> {
+    c.require_owner()?;
+    let d = docs::load(&state, &c, &id).await?;
+    let name = req.name.clone();
+    let commit = with_repo(&state, &d.id, move |repo| {
+        let commit = match req.rev {
+            Some(r) => gitrepo::resolve(repo, &r)?,
+            None => gitrepo::head(repo)?.ok_or_else(|| anyhow::anyhow!("no commits"))?,
+        };
+        gitrepo::tag(repo, &req.name, commit)?;
+        Ok(commit)
+    })
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?;
+    let _ = state.mirror_tx.send(d.id.clone());
+    let v = versions(
+        State(state),
+        Extension(c),
+        Path(id),
+        Query(VersionsQuery {
+            limit: Some(1),
+            author: None,
+            rev: Some(commit.to_string()),
+        }),
+    )
     .await?
-    .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(SyncResult {
-        written,
+    .0
+    .into_iter()
+    .next()
+    .ok_or_else(|| bad(format!("tagged {name} but could not read it back")))?;
+    Ok(Json(v))
+}
+
+async fn restore(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<RestoreRequest>,
+) -> ApiResult<Json<texdojo_api::SyncResult>> {
+    let d = docs::load(&state, &c, &id).await?;
+    let head = docs::restore(&state, &c, &d, &req.rev).await?;
+    Ok(Json(texdojo_api::SyncResult {
+        written: 0,
         deleted: 0,
+        commit: Some(head.to_string()),
+        committed: true,
     }))
 }
 
-async fn delete_files(
+async fn build(
     State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
     Path(id): Path<String>,
-    Json(req): Json<DeleteFiles>,
-) -> ApiResult<Json<SyncResult>> {
-    load_env(&state, &id).await?;
-    let busy = state.try_busy(&id).ok_or_else(AppError::busy)?;
-    let dir = state.cfg.env_dir(&id);
-    let deleted = tokio::task::spawn_blocking(move || {
-        let _busy = busy;
-        workspace::delete(&dir, &req.paths)
+    body: Option<Json<BuildRequest>>,
+) -> ApiResult<Response> {
+    let d = docs::load(&state, &c, &id).await?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    builds::start(state, &c, d, req).await
+}
+
+async fn list_builds(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<texdojo_api::Build>>> {
+    let d = docs::load(&state, &c, &id).await?;
+    Ok(Json(
+        db::list_builds(&state.db, &d.id, 100)
+            .await?
+            .iter()
+            .map(|b| b.to_api())
+            .collect(),
+    ))
+}
+
+async fn pdf(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<RevQuery>,
+) -> ApiResult<Response> {
+    let d = docs::load(&state, &c, &id).await?;
+    let commit = with_repo(&state, &d.id, move |repo| match q.rev {
+        Some(r) => gitrepo::resolve(repo, &r),
+        None => gitrepo::head(repo)?.ok_or_else(|| anyhow::anyhow!("no commits")),
     })
-    .await?
-    .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    Ok(Json(SyncResult {
-        written: 0,
-        deleted,
-    }))
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?;
+    let path = state
+        .cfg
+        .doc_dir(&d.id)
+        .join("pdfs")
+        .join(format!("{commit}.pdf"));
+    match tokio::fs::read(&path).await {
+        Ok(data) => Ok((
+            [
+                (header::CONTENT_TYPE, "application/pdf".to_string()),
+                (
+                    header::HeaderName::from_static("x-texdojo-commit"),
+                    commit.to_string(),
+                ),
+            ],
+            data,
+        )
+            .into_response()),
+        Err(_) => Err(AppError::new(
+            StatusCode::NOT_FOUND,
+            format!(
+                "no PDF kept for {}; build it with `texdojo build --rev {}`",
+                docs::short(&commit.to_string()),
+                docs::short(&commit.to_string())
+            ),
+        )),
+    }
 }
 
 async fn get_output(
     State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
     Path((id, path)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    load_env(&state, &id).await?;
-    let dir = state.cfg.env_dir(&id);
+    let d = docs::load(&state, &c, &id).await?;
+    let dir = state.cfg.doc_dir(&d.id).join("build");
     let p = path.clone();
-    let data = tokio::task::spawn_blocking(move || workspace::read_file(&dir, &p))
+    let data = tokio::task::spawn_blocking(move || crate::workspace::read_file(&dir, &p))
         .await?
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?
+        .map_err(|e| bad(format!("{e:#}")))?
         .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, format!("{path} not found")))?;
     let mime = match path.rsplit('.').next().unwrap_or("") {
         "pdf" => "application/pdf",
         "gz" => "application/gzip",
-        "log" | "tex" | "txt" | "aux" | "bib" | "cls" | "sty" => "text/plain; charset=utf-8",
+        "log" | "tex" | "txt" | "aux" | "bib" | "cls" | "sty" | "blg" => {
+            "text/plain; charset=utf-8"
+        }
         _ => "application/octet-stream",
     };
     Ok(([(header::CONTENT_TYPE, mime)], data).into_response())
 }
 
 /// An NDJSON response fed by `rx`. `X-Accel-Buffering: no` tells nginx to pass it through live.
-fn event_stream(rx: mpsc::UnboundedReceiver<Event>) -> Response {
+pub fn event_stream(rx: mpsc::UnboundedReceiver<Event>) -> Response {
     let body = UnboundedReceiverStream::new(rx).map(|ev| {
         let mut line = serde_json::to_vec(&ev).unwrap_or_default();
         line.push(b'\n');
@@ -279,7 +624,7 @@ fn event_stream(rx: mpsc::UnboundedReceiver<Event>) -> Response {
     (headers, Body::from_stream(body)).into_response()
 }
 
-fn log_event(out: LogOutput) -> Option<Event> {
+pub fn log_event(out: LogOutput) -> Option<Event> {
     let (stream, bytes) = match out {
         LogOutput::StdOut { message } | LogOutput::Console { message } => (Stream::Stdout, message),
         LogOutput::StdErr { message } => (Stream::Stderr, message),
@@ -291,7 +636,7 @@ fn log_event(out: LogOutput) -> Option<Event> {
     })
 }
 
-async fn require_image(state: &SharedState) -> ApiResult<()> {
+pub async fn require_image(state: &SharedState) -> ApiResult<()> {
     if state.building.load(Ordering::SeqCst) {
         return Err(AppError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -313,111 +658,15 @@ async fn require_image(state: &SharedState) -> ApiResult<()> {
     Ok(())
 }
 
-/// Runs `cmd` in a fresh container on the environment's workspace and streams events.
-fn spawn_run(
-    state: SharedState,
-    env_id: String,
-    cmd: Vec<String>,
-    busy: crate::BusyGuard,
-    record: bool,
-) -> Response {
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        let _busy = busy;
-        let permit = match state.slots.try_acquire() {
-            Ok(p) => p,
-            Err(_) => {
-                let _ = tx.send(Event::Log {
-                    stream: Stream::Stderr,
-                    text: "texdojo: waiting for a free compile slot\n".into(),
-                });
-                match state.slots.acquire().await {
-                    Ok(p) => p,
-                    Err(_) => return,
-                }
-            }
-        };
-        let spec = RunSpec {
-            host_workspace: state.cfg.host_env_dir(&env_id),
-            cmd,
-            image: state.cfg.tex_image.clone(),
-            user: state.cfg.run_user.clone(),
-            limits: state.cfg.limits.clone(),
-        };
-        let log_tx = tx.clone();
-        let result = texdojo_runner::run(&state.docker, &spec, move |out| {
-            if let Some(ev) = log_event(out) {
-                let _ = log_tx.send(ev);
-            }
-        })
-        .await;
-        drop(permit);
-        match result {
-            Ok(outcome) => {
-                if outcome.oom_killed {
-                    let _ = tx.send(Event::Log {
-                        stream: Stream::Stderr,
-                        text: format!(
-                            "texdojo: the compile ran out of memory ({} MB limit); \
-                             raise TEXDOJO_MEMORY_MB on the server\n",
-                            state.cfg.limits.memory_bytes / (1024 * 1024)
-                        ),
-                    });
-                }
-                if record {
-                    if let Err(e) = db::record_compile(&state.db, &env_id, outcome.exit_code).await
-                    {
-                        warn!("recording compile result: {e:#}");
-                    }
-                }
-                let _ = tx.send(Event::Done {
-                    exit_code: outcome.exit_code,
-                    timed_out: outcome.timed_out,
-                    elapsed_ms: outcome.elapsed.as_millis() as u64,
-                });
-            }
-            Err(e) => {
-                warn!("run in {env_id} failed: {e:#}");
-                let _ = tx.send(Event::Error {
-                    message: format!("{e:#}"),
-                });
-            }
-        }
-    });
-    event_stream(rx)
-}
-
-async fn compile(
-    State(state): State<SharedState>,
-    Path(id): Path<String>,
-    body: Option<Json<CompileRequest>>,
-) -> ApiResult<Response> {
-    let mut env = load_env(&state, &id).await?;
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    if let Some(main) = req.main {
-        check_main(&main)?;
-        env.main = main;
-    }
-    if let Some(engine) = req.engine {
-        env.engine = engine;
-    }
-    db::update_settings(&state.db, &id, env.engine, &env.main).await?;
-    require_image(&state).await?;
-    let busy = state.try_busy(&id).ok_or_else(AppError::busy)?;
-    // After a failed or killed compile, make latexmk run again even if no source changed.
-    let force = env.last_exit_code != Some(0);
-    let cmd = compile_command(env.engine, &env.main, force);
-    Ok(spawn_run(state, id, cmd, busy, true))
-}
-
 async fn exec(
     State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
     Path(id): Path<String>,
     Json(req): Json<ExecRequest>,
 ) -> ApiResult<Response> {
-    load_env(&state, &id).await?;
+    let d = docs::load(&state, &c, &id).await?;
     let Some(program) = req.cmd.first() else {
-        return Err(AppError::new(StatusCode::BAD_REQUEST, "empty command"));
+        return Err(bad("empty command"));
     };
     if !state.cfg.exec_allow.iter().any(|p| p == program) {
         return Err(AppError::new(
@@ -438,10 +687,584 @@ async fn exec(
             "shell escape and latexmk -r/-e are not allowed",
         ));
     }
-    require_image(&state).await?;
-    let busy = state.try_busy(&id).ok_or_else(AppError::busy)?;
-    Ok(spawn_run(state, id, req.cmd, busy, false))
+    builds::exec(state, d, req.cmd).await
 }
+
+#[derive(Deserialize, Default)]
+struct ApproveBody {
+    #[serde(default = "yes")]
+    approve: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+async fn approve(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    body: Option<Json<ApproveBody>>,
+) -> ApiResult<Json<Document>> {
+    c.require_owner()?;
+    let d = docs::load(&state, &c, &id).await?;
+    let approve = body.map(|Json(b)| b.approve).unwrap_or(true);
+    if approve && !d.shell_escape_requested {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "the head's texdojo.toml does not ask for shell escape ([build] shell_escape = true)",
+        ));
+    }
+    db::set_shell_escape_approved(&state.db, &d.id, approve).await?;
+    let d = docs::load(&state, &c, &id).await?;
+    Ok(Json(docs::to_api(&state, &d).await?))
+}
+
+async fn head_manifest(state: &SharedState, d: &DocRow) -> ApiResult<Manifest> {
+    let raw = with_repo(state, &d.id, |repo| {
+        let Some(h) = gitrepo::head(repo)? else {
+            return Ok(None);
+        };
+        gitrepo::read_file(repo, h, manifest::FILE)
+    })
+    .await?;
+    Manifest::from_file(raw.as_deref()).map_err(|e| bad(format!("{e:#}")))
+}
+
+async fn deps_status(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<DepsStatus>> {
+    let d = docs::load(&state, &c, &id).await?;
+    let m = head_manifest(&state, &d).await?;
+    let image = if m.has_packages() {
+        layers::tag_for_hash(&state, &m.hash()).await?
+    } else {
+        state.cfg.tex_image.clone()
+    };
+    let size = texdojo_runner::image_size(&state.docker, &image).await;
+    Ok(Json(DepsStatus {
+        manifest_hash: m.hash(),
+        packages: m.packages(),
+        present: size.is_some(),
+        size_bytes: size,
+        image,
+    }))
+}
+
+async fn deps_apply(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let d = docs::load(&state, &c, &id).await?;
+    let m = head_manifest(&state, &d).await?;
+    require_image(&state).await?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let log_tx = tx.clone();
+        let r = layers::image_for(&state, &m, move |l| {
+            let _ = log_tx.send(Event::Log {
+                stream: Stream::Stdout,
+                text: l.to_string(),
+            });
+        })
+        .await;
+        let _ = tx.send(match r {
+            Ok(img) => {
+                let _ = tx.send(Event::Log {
+                    stream: Stream::Stdout,
+                    text: format!("texdojo: {} runs on {img}\n", d.slug),
+                });
+                Event::Done {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                }
+            }
+            Err(e) => Event::Error {
+                message: format!("{e:#}"),
+            },
+        });
+    });
+    Ok(event_stream(rx))
+}
+
+async fn package_usage(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Json<Vec<texdojo_api::PackageUsage>>> {
+    c.require_owner()?;
+    Ok(Json(layers::usage(&state).await?))
+}
+
+// ---------------------------------------------------------------- sessions
+
+async fn open_session(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<texdojo_api::Session>)> {
+    let d = docs::load(&state, &c, &id).await?;
+    if d.archived {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "the document is archived",
+        ));
+    }
+    let s = sessions::open(&state, &c, &d).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(sessions::to_api(&state, &s).await),
+    ))
+}
+
+async fn doc_sessions(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Vec<texdojo_api::Session>>> {
+    let d = docs::load(&state, &c, &id).await?;
+    let mut out = Vec::new();
+    for s in db::list_sessions(&state.db, Some(&d.id), &[]).await? {
+        if c.is_owner() || s.identity_id == c.id {
+            out.push(sessions::to_api(&state, &s).await);
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize, Default)]
+struct SessionsQuery {
+    status: Option<String>,
+}
+
+async fn list_sessions(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Query(q): Query<SessionsQuery>,
+) -> ApiResult<Json<Vec<texdojo_api::Session>>> {
+    let statuses: Vec<SessionStatus> = q
+        .status
+        .as_deref()
+        .map(|s| s.split(',').map(SessionStatus::parse).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for s in db::list_sessions(&state.db, None, &statuses).await? {
+        if c.is_owner() || s.identity_id == c.id {
+            out.push(sessions::to_api(&state, &s).await);
+        }
+    }
+    Ok(Json(out))
+}
+
+async fn get_session(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+) -> ApiResult<Json<texdojo_api::Session>> {
+    let s = sessions::load(&state, &c, &sid).await?;
+    Ok(Json(sessions::to_api(&state, &s).await))
+}
+
+async fn session_exec(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+    Json(req): Json<ExecRequest>,
+) -> ApiResult<Response> {
+    let (s, live) = sessions::load_active(&state, &c, &sid).await?;
+    if req.cmd.is_empty() {
+        return Err(bad("empty command"));
+    }
+    let container = s
+        .container_id
+        .clone()
+        .ok_or_else(|| AppError::new(StatusCode::CONFLICT, "the session has no container"))?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let r: Result<i64> = async {
+            let mut exec = texdojo_runner::exec_attached(
+                &state.docker,
+                &container,
+                req.cmd,
+                &state.cfg.run_user,
+                texdojo_runner::WORKDIR,
+                false,
+                vec![],
+            )
+            .await?;
+            drop(exec.input);
+            while let Some(item) = exec.output.next().await {
+                live.touch();
+                if let Some(ev) = log_event(item?) {
+                    let _ = tx.send(ev);
+                }
+            }
+            Ok(texdojo_runner::exec_exit_code(&state.docker, &exec.id)
+                .await
+                .unwrap_or(-1))
+        }
+        .await;
+        let _ = tx.send(match r {
+            Ok(code) => Event::Done {
+                exit_code: Some(code),
+                timed_out: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            },
+            Err(e) => Event::Error {
+                message: format!("{e:#}"),
+            },
+        });
+    });
+    Ok(event_stream(rx))
+}
+
+async fn session_save(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+    body: Option<Json<SaveRequest>>,
+) -> ApiResult<Json<SaveResult>> {
+    let (s, live) = sessions::load_active(&state, &c, &sid).await?;
+    let msg = body.and_then(|Json(b)| b.message);
+    let _g = live.lock.lock().await;
+    let (tip, committed) = sessions::save(&state, &s, msg.as_deref()).await?;
+    Ok(Json(SaveResult {
+        commit: Some(tip.to_string()),
+        committed,
+    }))
+}
+
+async fn session_upload(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<texdojo_api::SyncResult>> {
+    let (s, _live) = sessions::load_active(&state, &c, &sid).await?;
+    let container = s
+        .container_id
+        .clone()
+        .ok_or_else(|| AppError::new(StatusCode::CONFLICT, "the session has no container"))?;
+    let (uid, gid) = state.cfg.run_ids().unwrap_or((1000, 1000));
+    let (tar, n) =
+        tokio::task::spawn_blocking(move || sessions::repack_upload(&body, uid as u64, gid as u64))
+            .await?
+            .map_err(|e| bad(format!("{e:#}")))?;
+    texdojo_runner::upload_tar(&state.docker, &container, texdojo_runner::WORKDIR, tar).await?;
+    Ok(Json(texdojo_api::SyncResult {
+        written: n,
+        deleted: 0,
+        commit: s.last_commit.clone(),
+        committed: false,
+    }))
+}
+
+async fn session_archive(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+) -> ApiResult<Response> {
+    let (s, _live) = sessions::load_active(&state, &c, &sid).await?;
+    let container = s
+        .container_id
+        .clone()
+        .ok_or_else(|| AppError::new(StatusCode::CONFLICT, "the session has no container"))?;
+    let tar =
+        texdojo_runner::download_tar(&state.docker, &container, texdojo_runner::WORKDIR, 1 << 30)
+            .await?;
+    // Re-pack as a gzip of the working copy, without the `work/` prefix.
+    let gz = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+        let mut out = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let mut archive = tar::Archive::new(&tar[..]);
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path = entry.path()?.to_string_lossy().into_owned();
+            let Some((_, rel)) = path.split_once('/') else {
+                continue;
+            };
+            let Some(rel) = texdojo_api::safe_rel_path(rel) else {
+                continue;
+            };
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data)?;
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            out.append_data(&mut h, rel, &data[..])?;
+        }
+        Ok(out.into_inner()?.finish()?)
+    })
+    .await??;
+    Ok(([(header::CONTENT_TYPE, "application/gzip")], gz).into_response())
+}
+
+async fn session_end(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+) -> ApiResult<Json<EndResult>> {
+    sessions::load(&state, &c, &sid).await?;
+    let (s, outcome) = sessions::end(&state, &sid).await?;
+    Ok(Json(EndResult {
+        session: sessions::to_api(&state, &s).await,
+        outcome,
+    }))
+}
+
+async fn session_merge(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+) -> ApiResult<Json<EndResult>> {
+    let (s, outcome) = sessions::merge_review(&state, &c, &sid).await?;
+    Ok(Json(EndResult {
+        session: sessions::to_api(&state, &s).await,
+        outcome,
+    }))
+}
+
+async fn session_discard(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(sid): Path<String>,
+) -> ApiResult<Json<EndResult>> {
+    let s = sessions::discard(&state, &c, &sid).await?;
+    Ok(Json(EndResult {
+        session: sessions::to_api(&state, &s).await,
+        outcome: "discarded".into(),
+    }))
+}
+
+// ---------------------------------------------------------------- identities and keys
+
+async fn identity_api(state: &SharedState, r: &db::IdentityRow) -> ApiResult<Identity> {
+    Ok(Identity {
+        id: r.id.clone(),
+        name: r.name.clone(),
+        kind: r.kind(),
+        documents: r.documents(),
+        created_at: r.created_at.clone(),
+        keys: db::list_keys(&state.db, Some(&r.id))
+            .await?
+            .iter()
+            .map(|k| k.to_api())
+            .collect(),
+    })
+}
+
+async fn list_identities(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Json<Vec<Identity>>> {
+    c.require_owner()?;
+    let mut out = Vec::new();
+    for r in db::list_identities(&state.db).await? {
+        out.push(identity_api(&state, &r).await?);
+    }
+    Ok(Json(out))
+}
+
+async fn check_scope(state: &SharedState, docs_scope: &[String]) -> ApiResult<Vec<String>> {
+    let mut out = Vec::new();
+    for d in docs_scope {
+        if d == "*" {
+            out.push(d.clone());
+            continue;
+        }
+        let doc = db::get_document(&state.db, d)
+            .await?
+            .ok_or_else(|| bad(format!("no document {d:?}")))?;
+        out.push(doc.id);
+    }
+    Ok(out)
+}
+
+async fn add_key_for(state: &SharedState, identity: &str, line: &str) -> ApiResult<db::KeyRow> {
+    let (fp, alg, comment, normalized) =
+        auth::parse_public_key(line).map_err(|e| bad(format!("{e:#}")))?;
+    if let Some(existing) = db::key_by_fingerprint(&state.db, &fp).await? {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!("key {fp} is already registered to {}", existing.identity_id),
+        ));
+    }
+    let row = db::KeyRow {
+        fingerprint: fp,
+        identity_id: identity.to_string(),
+        public_key: normalized,
+        algorithm: alg,
+        comment,
+        added_at: db::now(),
+    };
+    db::insert_key(&state.db, &row).await?;
+    Ok(row)
+}
+
+async fn create_identity(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Json(req): Json<CreateIdentity>,
+) -> ApiResult<(StatusCode, Json<IdentityCreated>)> {
+    c.require_owner()?;
+    if !auth::valid_name(&req.name) {
+        return Err(bad(
+            "agent names are 1-40 characters of letters, digits, - _ .",
+        ));
+    }
+    if db::get_identity(&state.db, &req.name).await?.is_some() || req.name == state.cfg.owner_name {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!("{:?} already exists", req.name),
+        ));
+    }
+    let scope = check_scope(&state, &req.documents).await?;
+    let token = auth::new_token();
+    let row = db::IdentityRow {
+        id: db::new_id(),
+        name: req.name.clone(),
+        kind: "agent".into(),
+        token_hash: Some(auth::hash_token(&token)),
+        documents: serde_json::to_string(&scope)?,
+        created_at: db::now(),
+    };
+    if let Some(k) = &req.ssh_key {
+        auth::parse_public_key(k).map_err(|e| bad(format!("{e:#}")))?;
+    }
+    db::insert_identity(&state.db, &row).await?;
+    if let Some(k) = &req.ssh_key {
+        add_key_for(&state, &row.id, k).await?;
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(IdentityCreated {
+            identity: identity_api(&state, &row).await?,
+            token,
+        }),
+    ))
+}
+
+async fn update_identity(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateIdentity>,
+) -> ApiResult<Json<Identity>> {
+    c.require_owner()?;
+    let r = db::get_identity(&state.db, &id)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such identity"))?;
+    if r.kind() == IdentityKind::Owner {
+        return Err(bad("the owner's scope is every document"));
+    }
+    if let Some(docs) = req.documents {
+        let scope = check_scope(&state, &docs).await?;
+        db::set_identity_documents(&state.db, &r.id, &scope).await?;
+    }
+    let r = db::get_identity(&state.db, &r.id).await?.unwrap_or(r);
+    Ok(Json(identity_api(&state, &r).await?))
+}
+
+async fn delete_identity(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    c.require_owner()?;
+    let r = db::get_identity(&state.db, &id)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such identity"))?;
+    if r.kind() == IdentityKind::Owner {
+        return Err(bad("the owner cannot be removed"));
+    }
+    for s in db::list_sessions(&state.db, None, &[SessionStatus::Active]).await? {
+        if s.identity_id == r.id {
+            let _ = sessions::end(&state, &s.id).await;
+        }
+    }
+    db::delete_identity(&state.db, &r.id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_token(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<IdentityCreated>> {
+    c.require_owner()?;
+    let r = db::get_identity(&state.db, &id)
+        .await?
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such identity"))?;
+    if r.kind() == IdentityKind::Owner {
+        return Err(bad(
+            "the owner's token is TEXDOJO_TOKEN in the server's settings",
+        ));
+    }
+    let token = auth::new_token();
+    db::set_identity_token(&state.db, &r.id, &auth::hash_token(&token)).await?;
+    Ok(Json(IdentityCreated {
+        identity: identity_api(&state, &r).await?,
+        token,
+    }))
+}
+
+async fn list_keys(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Json<Vec<texdojo_api::SshKey>>> {
+    let rows = if c.is_owner() {
+        db::list_keys(&state.db, None).await?
+    } else {
+        db::list_keys(&state.db, Some(&c.id)).await?
+    };
+    Ok(Json(rows.iter().map(|k| k.to_api()).collect()))
+}
+
+async fn add_key(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Json(req): Json<AddKey>,
+) -> ApiResult<(StatusCode, Json<texdojo_api::SshKey>)> {
+    // Only the owner registers keys, for itself or for an agent.
+    c.require_owner()?;
+    let identity = match &req.identity {
+        Some(i) => {
+            db::get_identity(&state.db, i)
+                .await?
+                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such identity"))?
+                .id
+        }
+        None => c.id.clone(),
+    };
+    let row = add_key_for(&state, &identity, &req.public_key).await?;
+    Ok((StatusCode::CREATED, Json(row.to_api())))
+}
+
+async fn delete_key(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(fp): Path<String>,
+) -> ApiResult<StatusCode> {
+    c.require_owner()?;
+    if db::delete_key(&state.db, &fp).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::new(StatusCode::NOT_FOUND, "no such key"))
+    }
+}
+
+// ---------------------------------------------------------------- image and backups
 
 async fn image_status(State(state): State<SharedState>) -> ApiResult<Json<ImageInfo>> {
     let info = texdojo_runner::image_info(&state.docker, &state.cfg.tex_image).await;
@@ -476,7 +1299,11 @@ pub async fn build_tex_image(state: &SharedState, mut on_line: impl FnMut(&str))
     .await
 }
 
-async fn classes_sync(State(state): State<SharedState>) -> ApiResult<Response> {
+async fn classes_sync(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Response> {
+    c.require_owner()?;
     let guard = state
         .try_build()
         .ok_or_else(|| AppError::new(StatusCode::CONFLICT, "an image build is already running"))?;
@@ -520,4 +1347,64 @@ async fn classes_sync(State(state): State<SharedState>) -> ApiResult<Response> {
         });
     });
     Ok(event_stream(rx))
+}
+
+async fn backup_status(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Json<texdojo_api::BackupStatus>> {
+    c.require_owner()?;
+    Ok(Json(backup::status(&state).await?))
+}
+
+fn backup_stream(state: SharedState, drill: bool) -> Response {
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let log_tx = tx.clone();
+        let mut on_line = move |l: &str| {
+            let _ = log_tx.send(Event::Log {
+                stream: Stream::Stdout,
+                text: l.to_string(),
+            });
+        };
+        let r = if drill {
+            backup::drill(&state, &mut on_line).await
+        } else {
+            backup::snapshot(&state, &mut on_line).await
+        };
+        let _ = tx.send(match r {
+            Ok(msg) => {
+                let _ = tx.send(Event::Log {
+                    stream: Stream::Stdout,
+                    text: format!("texdojo: {msg}\n"),
+                });
+                Event::Done {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                }
+            }
+            Err(e) => Event::Error {
+                message: format!("{e:#}"),
+            },
+        });
+    });
+    event_stream(rx)
+}
+
+async fn backup_run(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Response> {
+    c.require_owner()?;
+    Ok(backup_stream(state, false))
+}
+
+async fn backup_drill(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Response> {
+    c.require_owner()?;
+    Ok(backup_stream(state, true))
 }

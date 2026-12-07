@@ -8,9 +8,11 @@ services:
     build: .
     image: texdojo-server:local
     restart: unless-stopped
-    depends_on: [docker-proxy]
+    depends_on: [docker-proxy, pkgproxy]
     environment:
       TEXDOJO_TOKEN: ${TEXDOJO_TOKEN:?set TEXDOJO_TOKEN in .env}
+      TEXDOJO_OWNER_NAME: ${TEXDOJO_OWNER_NAME:-owner}
+      TEXDOJO_OWNER_EMAIL: ${TEXDOJO_OWNER_EMAIL:-owner@texdojo}
       TEXDOJO_BASE_PATH: ${TEXDOJO_BASE_PATH:-}
       TEXDOJO_CLASS_REPOS: ${TEXDOJO_CLASS_REPOS:-}
       TEXDOJO_BASE_IMAGE: ${TEXDOJO_BASE_IMAGE:-texlive/texlive:latest}
@@ -18,21 +20,49 @@ services:
       TEXDOJO_MAX_CONCURRENT: ${TEXDOJO_MAX_CONCURRENT:-2}
       TEXDOJO_TIMEOUT_SECS: ${TEXDOJO_TIMEOUT_SECS:-300}
       TEXDOJO_MEMORY_MB: ${TEXDOJO_MEMORY_MB:-2048}
+      TEXDOJO_PDF_KEEP: ${TEXDOJO_PDF_KEEP:-20}
+      # SSH gateway for agents: `ssh -p 2222 <document>@<host>`.
+      TEXDOJO_SSH_HOST: ${TEXDOJO_SSH_HOST:-}
+      TEXDOJO_SSH_PUBLIC_PORT: ${TEXDOJO_SSH_PUBLIC_PORT:-2222}
+      TEXDOJO_SESSION_MEMORY_MB: ${TEXDOJO_SESSION_MEMORY_MB:-2048}
+      TEXDOJO_SESSION_IDLE_MINS: ${TEXDOJO_SESSION_IDLE_MINS:-60}
+      TEXDOJO_MAX_SESSIONS: ${TEXDOJO_MAX_SESSIONS:-4}
+      # Per-document packages (texdojo.toml) are built on the internal
+      # texdojo-packages network, whose only way out is the pkgproxy allowlist.
+      TEXDOJO_PACKAGE_NETWORK: texdojo-packages
+      TEXDOJO_PACKAGE_PROXY: http://pkgproxy:3128
+      TEXDOJO_CTAN_REPOSITORY: ${TEXDOJO_CTAN_REPOSITORY:-https://ctan.math.illinois.edu/systems/texlive/tlnet}
+      TEXDOJO_LAYER_MAX_MB: ${TEXDOJO_LAYER_MAX_MB:-2048}
+      # Nightly snapshots: restic reads only its own environment variables.
+      # Leave RESTIC_REPOSITORY empty to turn snapshots off.
+      TEXDOJO_BACKUP_AT: ${TEXDOJO_BACKUP_AT:-03:30}
+      RESTIC_REPOSITORY: ${RESTIC_REPOSITORY:-}
+      RESTIC_PASSWORD: ${RESTIC_PASSWORD:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      # Optional git mirror (off unless set), e.g. git@github.com:you/{slug}.git
+      TEXDOJO_MIRROR_URL: ${TEXDOJO_MIRROR_URL:-}
+      TEXDOJO_MIRROR_KEY: ${TEXDOJO_MIRROR_KEY:-}
       # Compile containers bind-mount workspaces by their path on the Docker
       # host, so the data folder is mounted at the same path inside this container.
       TEXDOJO_DATA_DIR: ${TEXDOJO_HOME:-/srv/texdojo}/data
       TEXDOJO_FONTS_DIR: ${TEXDOJO_HOME:-/srv/texdojo}/fonts
       # Talk to Docker through the socket proxy below, never the raw socket.
       DOCKER_HOST: tcp://docker-proxy:2375
+    # Other restic backends (B2_, AZURE_, GOOGLE_, OS_, ST_, RCLONE_ variables)
+    # can be added here or through an env_file.
     volumes:
       - ${TEXDOJO_HOME:-/srv/texdojo}:${TEXDOJO_HOME:-/srv/texdojo}
     ports:
       - ${TEXDOJO_PORT:-127.0.0.1:8080}:8080
+      # SSH speaks for itself (no nginx in front), so it listens publicly.
+      - ${TEXDOJO_SSH_PORT:-2222}:2222
     networks: [default, docker]
 
-  # Exposes only the Docker API calls TeX dojo needs (containers, images,
-  # builds) on a private network. Docker access is still powerful: keep this
-  # network internal and the server behind auth.
+  # Exposes only the Docker API calls TeX dojo needs (containers, exec,
+  # images, builds) on a private network. Docker access is still powerful:
+  # keep this network internal and the server behind auth.
   docker-proxy:
     image: tecnativa/docker-socket-proxy:latest
     restart: unless-stopped
@@ -45,12 +75,13 @@ services:
       POST: 1
       ALLOW_START: 1
       ALLOW_RESTARTS: 1
+      # Agent sessions and `texdojo exec` run commands in their own containers.
+      EXEC: 1
       PING: 1
       VERSION: 1
       INFO: 0
       NETWORKS: 0
       VOLUMES: 0
-      EXEC: 0
       SWARM: 0
       SERVICES: 0
       TASKS: 0
@@ -62,6 +93,21 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     networks: [docker]
 
+  # Caching proxy that lets package-layer builds reach package mirrors only.
+  pkgproxy:
+    image: ubuntu/squid:latest
+    restart: unless-stopped
+    volumes:
+      - ./docker/pkgproxy/squid.conf:/etc/squid/squid.conf:ro
+      - pkgcache:/var/spool/squid
+    networks: [default, packages]
+
 networks:
   docker:
     internal: true
+  packages:
+    name: texdojo-packages
+    internal: true
+
+volumes:
+  pkgcache:

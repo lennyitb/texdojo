@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for TeX dojo updates every 2 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+RandomizedDelaySec=15s
+
+[Install]
+WantedBy=timers.target

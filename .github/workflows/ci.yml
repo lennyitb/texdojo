@@ -23,3 +23,30 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # After checks pass on main, move the `deploy` branch to that commit. Servers
+  # that follow `deploy` (deploy/autodeploy.sh) update themselves from it, so
+  # they only ever run commits that passed CI.
+  promote:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: promote
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Fast-forward deploy to this commit
+        run: |
+          if git fetch origin deploy 2>/dev/null; then
+            # Only move forward: never roll deploy back to an older commit.
+            if ! git merge-base --is-ancestor FETCH_HEAD "$GITHUB_SHA"; then
+              echo "deploy is not an ancestor of $GITHUB_SHA; leaving it alone"
+              exit 0
+            fi
+          fi
+          git push origin "$GITHUB_SHA:refs/heads/deploy"

@@ -408,10 +408,15 @@ async fn start(state: &SharedState, s: &SessionRow, image: &str) -> Result<()> {
     let name = format!("texdojo-session-{}", s.id);
     let _ = texdojo_runner::remove_container(&state.docker, &name).await;
     let rel = format!("documents/{}/sessions/{}", s.document_id, s.id);
+    let mut limits = state.cfg.session_limits.clone();
+    if s.agent {
+        // Claude runs in the same container as the compiles it starts
+        limits.memory_bytes += state.cfg.agent.memory_mb.max(0) * 1024 * 1024;
+    }
     let mut spec = RunSpec::tex(
         image,
         &state.cfg.run_user,
-        state.cfg.session_limits.clone(),
+        limits,
         vec![
             Mount::rw(state.cfg.host_path(&format!("{rel}/work")), WORKDIR),
             Mount::ro(state.cfg.host_path(&format!("{rel}/ctl")), CTL_DIR),
@@ -1045,6 +1050,28 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
                 }
             }
         }
+        "build" => {
+            let s = db::get_session(&state.db, &sid)
+                .await?
+                .context("no such session")?;
+            let saved = {
+                let _g = live.lock.lock().await;
+                save(&state, &s, Some("Build check")).await
+            };
+            match saved {
+                Ok((tip, _)) => {
+                    let (text, ok) = build_check(&state, &s, tip).await;
+                    out.push_str(&text);
+                    if !ok {
+                        code = 1;
+                    }
+                }
+                Err(e) => {
+                    out.push_str(&format!("texdojo: saving the working copy failed: {e:#}\n"));
+                    code = 1;
+                }
+            }
+        }
         "status" => {
             let s = db::get_session(&state.db, &sid)
                 .await?
@@ -1093,6 +1120,7 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
         _ => {
             out.push_str(
                 "texdojo commands in a session:\n  \
+                 texdojo build               save, then compile on the server exactly as the PDF the person sees\n  \
                  texdojo save [-m message]   commit the working copy to the session branch\n  \
                  texdojo status              show the session and whether the main line moved\n  \
                  texdojo deps apply          rebuild packages from texdojo.toml and restart\n  \
@@ -1123,6 +1151,127 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
         });
     }
     Ok(())
+}
+
+/// `texdojo build` in a session: compiles `commit` with the server's real build (its own
+/// container and limits, the PDF the person sees), and reports the result and errors.
+/// The full log goes to the session's control folder, read-only at /run/texdojo/build.log.
+async fn build_check(state: &SharedState, s: &SessionRow, commit: Oid) -> (String, bool) {
+    let Ok(Some(doc)) = db::get_document(&state.db, &s.document_id).await else {
+        return ("texdojo: the document is gone\n".into(), false);
+    };
+    let started = Instant::now();
+    let mut rx = loop {
+        match crate::builds::spawn_commit(state.clone(), doc.clone(), commit).await {
+            Ok(rx) => break rx,
+            Err(e)
+                if e.status() == StatusCode::CONFLICT
+                    && started.elapsed() < Duration::from_secs(600) =>
+            {
+                // another build of this document is running: wait for it
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(e) => {
+                return (
+                    format!("texdojo: the build could not start: {}\n", e.message()),
+                    false,
+                )
+            }
+        }
+    };
+    let mut output = String::new();
+    let mut result: Option<(Option<i64>, bool, u64)> = None;
+    let mut error: Option<String> = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            texdojo_api::Event::Log { text, .. } => output.push_str(&text),
+            texdojo_api::Event::Done {
+                exit_code,
+                timed_out,
+                elapsed_ms,
+            } => result = Some((exit_code, timed_out, elapsed_ms)),
+            texdojo_api::Event::Error { message } => error = Some(message),
+            texdojo_api::Event::Started { .. } => {}
+        }
+    }
+    let stem = texdojo_api::main_stem(&doc.main).to_string();
+    let log = crate::workspace::read_file(
+        &state.cfg.doc_dir(&doc.id).join("build"),
+        &format!("{stem}.log"),
+    )
+    .ok()
+    .flatten()
+    .map(|b| String::from_utf8_lossy(&b).into_owned())
+    .unwrap_or_default();
+    let ctl = session_dir(state, &s.document_id, &s.id).join("ctl");
+    let _ = std::fs::write(
+        ctl.join("build.log"),
+        if log.is_empty() { &output } else { &log },
+    );
+    let _ = std::fs::write(ctl.join("build-output.txt"), &output);
+    let short = docs::short(&commit.to_string()).to_string();
+    let (ok, mut text) = match (result, error) {
+        (_, Some(e)) => (false, format!("build of {short}: error: {e}\n")),
+        (Some((Some(0), _, ms)), _) => (
+            true,
+            format!("build of {short}: ok in {:.0} s\n", ms as f64 / 1000.0),
+        ),
+        (Some((_, true, ms)), _) => (
+            false,
+            format!(
+                "build of {short}: timed out after {:.0} s\n",
+                ms as f64 / 1000.0
+            ),
+        ),
+        (Some((code, _, ms)), _) => (
+            false,
+            format!(
+                "build of {short}: failed (exit {}) after {:.0} s\n",
+                code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                ms as f64 / 1000.0
+            ),
+        ),
+        (None, None) => (false, format!("build of {short}: ended without a result\n")),
+    };
+    let errors = log_errors(&log);
+    if !errors.is_empty() {
+        text.push_str("errors from the log:\n");
+        text.push_str(&errors);
+    } else if !ok {
+        // no TeX error lines: show the end of the build output (killed, missing files…)
+        let tail: Vec<&str> = output.lines().rev().take(25).collect();
+        text.push_str("end of the build output:\n");
+        for l in tail.into_iter().rev() {
+            text.push_str(l);
+            text.push('\n');
+        }
+    }
+    text.push_str(
+        "full log: /run/texdojo/build.log (build output: /run/texdojo/build-output.txt)\n",
+    );
+    (text, ok)
+}
+
+/// TeX error lines (`! …`) with the few lines after each, at most 12 errors.
+fn log_errors(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let mut out = String::new();
+    let mut n = 0;
+    let mut i = 0;
+    while i < lines.len() && n < 12 {
+        if lines[i].starts_with('!') {
+            n += 1;
+            for l in &lines[i..(i + 4).min(lines.len())] {
+                out.push_str("  ");
+                out.push_str(l);
+                out.push('\n');
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Saves active sessions on a timer and ends idle ones.

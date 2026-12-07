@@ -306,6 +306,9 @@ pub struct RunHandle {
     in_turn: AtomicBool,
     /// Accept edits: each turn merges into main when it ends.
     pub auto_accept: AtomicBool,
+    /// The branch tip after the last turn: work saved mid-turn (`texdojo build`) still
+    /// makes a turn when nothing changed after it.
+    last_turn_tip: Mutex<Option<String>>,
     finishing: AtomicBool,
     last_message: Mutex<String>,
     pub grant: Arc<Grant>,
@@ -540,17 +543,26 @@ fn clamp_limits(state: &SharedState, req: Option<RunLimits>) -> RunLimits {
 
 fn system_append(doc: &DocRow) -> String {
     format!(
-        "You are working in TeX dojo, on the LaTeX document \"{title}\" (slug `{slug}`). \
-/work is your private copy of it, on its own branch; TeX dojo commits /work after each of \
-your turns and builds the PDF, and depending on the person's setting your turns either merge \
-into the main line right away (they can undo any turn) or wait for their review, so don't \
-run git commit or `texdojo end`. Between your turns /work can change to take in edits the \
-person made on the main line. Folders the person attached from their computer are under \
-/volumes, read-only (ls it; it may be empty); the document can use them by absolute path. The main file is `{main}` and the \
-engine is {engine}; to check your work, run `latexmk -{engine_flag} -interaction=nonstopmode \
--outdir=/tmp/build {main}` and read the log. There is no network besides the Claude API. \
-To add TeX, Python or apt packages, edit texdojo.toml and run `texdojo deps apply`. \
-Keep the document compiling.",
+        r#"# TeX dojo
+
+You are working in TeX dojo, a server that keeps LaTeX documents in git and compiles them in throwaway containers. The person is editing the document "{title}" (slug `{slug}`) in the TeX dojo editor, with its PDF beside the source, and chats with you from there. The main file is `{main}` and the engine is {engine}.
+
+## Where things are
+- `/work` is your working copy of the document, on this chat's own branch. Every file in it is part of the document: TeX dojo commits /work after each of your turns. Keep build byproducts out of it (`.aux`, `.log`, `.fls`, `.fdb_latexmk`, `.synctex.gz`, `.toc`, `.out`, old PDFs); compile into /tmp.
+- `/volumes/<name>` holds folders the person attached from their computer: read-only, never committed, kept in step with their disk while the editor is open. `ls /volumes` to see them (it may be empty). To bring a project in, copy its sources into /work (`cp -r`), skipping byproducts and old PDFs, and make the root file `{main}` (rename it), because TeX dojo compiles `{main}`. Data that should stay outside the document can be read by absolute path, but then the build only works while the folder is attached.
+- After each turn TeX dojo builds the PDF the person sees. Depending on their setting your turn merges into the main line right away (they can undo any turn) or waits for their review. Don't run `git commit` or `texdojo end`. Between turns /work can change to take in the person's own edits.
+
+## Compiling
+- Run `texdojo build` to compile. It saves /work and compiles it with TeX dojo's real build, the one that makes the person's PDF, in its own container. It prints whether the build passed, the TeX errors with context, and writes the full log to `/run/texdojo/build.log`. When the person asks you to build, this is the build they mean; tell them the result.
+- Prefer it to compiling here: this container's memory is shared with you, so a large document (pgfplots with big data files, many figures) can be killed here (exit 137) though it builds fine in TeX dojo's build. If you do compile here, use `latexmk -{engine_flag} -interaction=nonstopmode -outdir=/tmp/build {main}`, and delete /tmp/build after a killed compile, because a truncated `.aux` breaks the next one.
+- Commands may run in the foreground for up to 10 minutes; don't put builds in the background and poll them.
+
+## Packages and limits
+- TeX Live is complete, and the server's own classes are installed (`kpsewhich <file>` finds them). There is no network besides the Claude API.
+- To add TeX, Python or apt packages, list them in `texdojo.toml` (sections `[tex] packages`, `[python] packages`, `[apt] packages`) and run `texdojo deps apply`. Shell escape needs the person's approval (`[build] shell_escape = true`, then they approve it).
+- `texdojo help` lists the session commands.
+
+Keep the document compiling."#,
         title = doc.title,
         slug = doc.slug,
         main = doc.main,
@@ -763,6 +775,11 @@ pub async fn start(
         .append(true)
         .open(&dir)?;
     let (input, input_rx) = mpsc::unbounded_channel();
+    // the branch tip now (catching up with main may have moved it)
+    let start_tip = db::get_session(&state.db, &session.id)
+        .await?
+        .and_then(|s| s.last_commit)
+        .or_else(|| session.last_commit.clone());
     let (events, _) = broadcast::channel(1024);
     let handle = Arc::new(RunHandle {
         id: rid.clone(),
@@ -778,6 +795,7 @@ pub async fn start(
         agent_failed: Mutex::new(None),
         in_turn: AtomicBool::new(false),
         auto_accept: AtomicBool::new(accept == AcceptMode::Auto),
+        last_turn_tip: Mutex::new(start_tip),
         finishing: AtomicBool::new(false),
         last_message: Mutex::new(String::new()),
         grant,
@@ -1420,7 +1438,26 @@ async fn save_turn(ctx: &Drive, message: &str) -> Option<git2::Oid> {
         .flatten()
         .unwrap_or_else(|| ctx.session.clone());
     match sessions::save_with(&ctx.state, &session, Some(message), trailers).await {
-        Ok((tip, true)) => {
+        Ok((tip, changed)) => {
+            let prev = h.last_turn_tip.lock().unwrap().replace(tip.to_string());
+            if !changed {
+                // nothing new since the last save: still a turn if that save happened during
+                // this turn (`texdojo build`) and isn't on the main line yet
+                if prev.as_deref() == Some(tip.to_string().as_str()) {
+                    return None;
+                }
+                let on_main = docs::with_repo(&ctx.state, &ctx.doc.id, move |repo| {
+                    Ok(match crate::gitrepo::head(repo)? {
+                        Some(head) => head == tip || crate::gitrepo::is_ancestor(repo, tip, head)?,
+                        None => false,
+                    })
+                })
+                .await
+                .unwrap_or(true);
+                if on_main {
+                    return None;
+                }
+            }
             h.emit(
                 "commit",
                 json!({"commit": tip.to_string(), "branch": session.branch, "message": message}),
@@ -1428,7 +1465,6 @@ async fn save_turn(ctx: &Drive, message: &str) -> Option<git2::Oid> {
             build(ctx, tip).await;
             Some(tip)
         }
-        Ok((_, false)) => None,
         Err(e) => {
             h.emit(
                 "error",

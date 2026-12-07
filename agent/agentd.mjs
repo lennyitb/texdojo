@@ -73,6 +73,8 @@ const q = query({
     settingSources: [],
     disallowedTools: disallowed,
     systemPrompt: { type: 'preset', preset: 'claude_code', append: cfg.systemAppend || '' },
+    // LaTeX builds run long: keep commands in the foreground for up to 10 minutes
+    env: { ...process.env, BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000' },
     stderr: (d) => event('stderr', { text: String(d).slice(0, 4000) }),
   },
 });

@@ -75,6 +75,7 @@ pub async fn image_for(
         context,
         &args,
         state.cfg.package_network.as_deref(),
+        true,
         |l| on_line(l),
     );
     match tokio::time::timeout(state.cfg.layer_timeout, build).await {

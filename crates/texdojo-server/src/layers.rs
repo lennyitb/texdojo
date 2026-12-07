@@ -88,14 +88,13 @@ pub async fn image_for(
             );
         }
     }
-    let size = texdojo_runner::image_size(&state.docker, &tag).await;
-    let base = texdojo_runner::image_size(&state.docker, &state.cfg.tex_image).await;
-    if let (Some(s), Some(b)) = (size, base) {
-        if s - b > state.cfg.layer_max_bytes {
+    let size = layer_size(state, &tag).await;
+    if let Some(s) = size {
+        if s > state.cfg.layer_max_bytes {
             let _ = texdojo_runner::remove_image(&state.docker, &tag).await;
             bail!(
                 "the package layer is {} MB, over the {} MB limit (TEXDOJO_LAYER_MAX_MB)",
-                (s - b) / 1_048_576,
+                s / 1_048_576,
                 state.cfg.layer_max_bytes / 1_048_576
             );
         }
@@ -106,6 +105,17 @@ pub async fn image_for(
 }
 
 /// Removes package layers no document or session uses. Runs daily.
+/// What a layer image adds on top of the compile image, in bytes; `None` if
+/// either image is missing.
+pub async fn layer_size(state: &SharedState, image: &str) -> Option<i64> {
+    let size = texdojo_runner::image_size(&state.docker, image).await?;
+    if image == state.cfg.tex_image {
+        return Some(0);
+    }
+    let base = texdojo_runner::image_size(&state.docker, &state.cfg.tex_image).await?;
+    Some((size - base).max(0))
+}
+
 pub async fn sweep(state: &SharedState) -> Result<usize> {
     let mut keep: HashSet<String> = HashSet::new();
     for d in db::list_documents(&state.db, false).await? {

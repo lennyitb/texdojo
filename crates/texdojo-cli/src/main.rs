@@ -846,7 +846,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                             "image:    {} ({})",
                             s.image,
                             match s.size_bytes {
-                                Some(b) => format!("built, {} MB", b / 1_048_576),
+                                Some(b) => format!("built, packages add {} MB", b / 1_048_576),
                                 None => "not built yet".into(),
                             }
                         );

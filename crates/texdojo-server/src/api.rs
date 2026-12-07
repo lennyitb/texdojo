@@ -743,12 +743,15 @@ async fn deps_status(
     } else {
         state.cfg.tex_image.clone()
     };
-    let size = texdojo_runner::image_size(&state.docker, &image).await;
+    let present = texdojo_runner::image_size(&state.docker, &image)
+        .await
+        .is_some();
     Ok(Json(DepsStatus {
         manifest_hash: m.hash(),
         packages: m.packages(),
-        present: size.is_some(),
-        size_bytes: size,
+        present,
+        // What the packages add, not the whole image with TeX Live.
+        size_bytes: layers::layer_size(&state, &image).await,
         image,
     }))
 }

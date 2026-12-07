@@ -100,6 +100,9 @@ pub struct AgentConfig {
     pub max_minutes: u64,
     /// Default effort for runs (TEXDOJO_AGENT_EFFORT); the model's default when unset.
     pub default_effort: Option<String>,
+    /// Extra memory a chat session's container gets for Claude itself, on top of the
+    /// session limit (Claude and LuaLaTeX share the container).
+    pub memory_mb: i64,
     /// Days to keep transcripts of ended runs; 0 keeps them forever.
     pub transcript_days: u64,
     /// Uncached input + cache writes + output tokens per run.
@@ -122,6 +125,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("max_turns", &self.max_turns)
             .field("max_minutes", &self.max_minutes)
             .field("default_effort", &self.default_effort)
+            .field("memory_mb", &self.memory_mb)
             .field("transcript_days", &self.transcript_days)
             .field("max_tokens", &self.max_tokens)
             .field("max_usd", &self.max_usd)
@@ -173,6 +177,7 @@ impl AgentConfig {
             max_turns: num("TEXDOJO_AGENT_MAX_TURNS", 100)?,
             max_minutes: num("TEXDOJO_AGENT_MAX_MINUTES", 60)?,
             default_effort: var("TEXDOJO_AGENT_EFFORT").filter(|e| !e.is_empty()),
+            memory_mb: num("TEXDOJO_AGENT_MEMORY_MB", 1536)?,
             transcript_days: num("TEXDOJO_AGENT_TRANSCRIPT_DAYS", 90)?,
             max_tokens: num("TEXDOJO_AGENT_MAX_TOKENS", 2_000_000)?,
             max_usd: num("TEXDOJO_AGENT_MAX_USD", 10.0)?,

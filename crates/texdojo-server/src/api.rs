@@ -46,6 +46,9 @@ impl AppError {
             "this document is busy with another compile",
         )
     }
+    pub fn status(&self) -> StatusCode {
+        self.0
+    }
     pub fn message(&self) -> &str {
         &self.1
     }

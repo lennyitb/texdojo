@@ -167,7 +167,9 @@ impl Manifest {
             }
         }
         if !apt.is_empty() {
-            d.push_str("RUN [\"apt-get\", \"update\"]\n");
+            // Fail on any index that can't be fetched, instead of installing from
+            // missing lists ("no installation candidate").
+            d.push_str("RUN [\"apt-get\", \"update\", \"--error-on=any\"]\n");
             let mut cmd: Vec<String> = ["apt-get", "install", "-y", "--no-install-recommends"]
                 .iter()
                 .map(|s| s.to_string())

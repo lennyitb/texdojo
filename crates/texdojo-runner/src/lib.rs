@@ -433,16 +433,19 @@ pub async fn build_image(
     build_args: &HashMap<String, String>,
     on_line: impl FnMut(&str),
 ) -> Result<()> {
-    build_image_on(docker, tag, context_tar, build_args, None, on_line).await
+    build_image_on(docker, tag, context_tar, build_args, None, false, on_line).await
 }
 
-/// Like [`build_image`], with the build's `RUN` steps attached to `network`.
+/// Like [`build_image`], with the build's `RUN` steps attached to `network`, and
+/// optionally without reusing cached steps (so a cached `apt-get update` that
+/// failed earlier, or went stale, is never reused).
 pub async fn build_image_on(
     docker: &Docker,
     tag: &str,
     context_tar: bytes::Bytes,
     build_args: &HashMap<String, String>,
     network: Option<&str>,
+    no_cache: bool,
     mut on_line: impl FnMut(&str),
 ) -> Result<()> {
     let mut opts = BuildImageOptionsBuilder::new()
@@ -450,6 +453,7 @@ pub async fn build_image_on(
         .dockerfile("Dockerfile")
         .rm(true)
         .forcerm(true)
+        .nocache(no_cache)
         .buildargs(build_args);
     if let Some(n) = network {
         opts = opts.networkmode(n);

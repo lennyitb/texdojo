@@ -73,6 +73,34 @@ Builds of one document run one at a time (`409` while busy). While the compile i
 | DELETE | `/agent/credentials` | **owner.** Remove it |
 | POST | `/agent/credentials/test` | **owner.** Check the stored credential → `{"ok", "kind", "status", "message"}` |
 
+| POST | `/documents/{id}/agent/runs` | **owner.** Start a Claude run: `{"prompt", "model"?, "session"?, "limits"?: {"turns", "minutes", "tokens", "usd"}}` → 201 with the run. Opens (or reuses) the agent's session on the document; limits can only be lowered below the server's. Runs beyond `TEXDOJO_AGENT_MAX_RUNS` start as `queued` |
+| GET | `/agent/runs?document=&status=&limit=` | Runs you can see, newest first. `status` takes a comma list |
+| GET | `/agent/runs/{rid}` | One run: `{"id", "document", "slug", "session", "requested_by", "agent", "model", "status", "prompt", "turns", "limits", "usage", "error", "started_at", "ended_at", "last_seq"}` |
+| GET | `/agent/runs/{rid}/events?after=<seq>` | The run's events from after `seq` (or `Last-Event-ID`), then live until `done`. ndjson, or SSE with `Accept: text/event-stream` |
+| POST | `/agent/runs/{rid}/messages` | `{"text"}`: steer. Joins the current turn if Claude is working → 202 `{"queued"}` |
+| POST | `/agent/runs/{rid}/interrupt` | End the current turn; the run stays open for the next message |
+| POST | `/agent/runs/{rid}/model` | `{"model"}`: switch model from the next request on |
+| POST | `/agent/runs/{rid}/stop` | End the run. What Claude changed is committed first |
+| GET | `/agent/usage?since=` | Usage since an RFC 3339 time or `7d` (default 30 days): `{"since", "runs", "total", "by_requester", "by_document", "by_model"}`. Owners see everyone's |
+
+Run statuses: `queued`, `starting`, `running`, then one of `done`, `stopped`, `limit` (a limit tripped), `failed`, `interrupted` (the server restarted under it). Usage is `{"calls", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "web_searches", "cost_usd"}`, with cost at API prices whatever the credential.
+
+Run events carry a sequence number, `{"seq", "type", ...}`:
+
+| Type | Body |
+|---|---|
+| `status` | `{"status": "queued"\|"starting"\|"running", "session"?, "model"?, "resume"?}` |
+| `user` | `{"text"}`: a prompt or message, as sent |
+| `sdk` | `{"message"}`: a Claude Agent SDK message as-is (assistant text, tool calls, tool results, results) |
+| `turn_end` | `{"subtype", "interrupted", "idle"}` |
+| `commit` | `{"commit", "branch", "message"}`: the turn's work, committed on the session branch |
+| `build` | `{"status": "started"\|"ok"\|"failed"\|"timeout"\|"error"\|"skipped", "build_id", "commit", ...}` |
+| `usage` | Usage so far |
+| `limit` | `{"limit": "turns"\|"minutes"\|"tokens"\|"dollars"}` |
+| `accepted`, `rejected`, `interrupted`, `model` | Acknowledgements from the harness |
+| `stderr`, `error` | `{"text"}` / `{"message"}` |
+| `done` | `{"status", "limit"}`: the last event |
+
 Agent containers don't call these. They reach only the model gateway (port 8790 on the internal `texdojo-agents` network), which accepts `POST /v1/messages` and `/v1/messages/count_tokens` with a per-run placeholder token and forwards them with the real credential.
 
 ## Server

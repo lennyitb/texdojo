@@ -91,9 +91,13 @@ pub struct AgentConfig {
     pub upstream: String,
     /// Extra CA certificates (PEM) to trust for the upstream, e.g. behind a TLS proxy.
     pub upstream_ca: Option<PathBuf>,
+    /// Where the server image keeps the agent toolchain (Node, SDK, agentd).
+    pub toolchain: PathBuf,
     pub default_model: String,
     pub max_turns: u32,
     pub max_minutes: u64,
+    /// Days to keep transcripts of ended runs; 0 keeps them forever.
+    pub transcript_days: u64,
     /// Uncached input + cache writes + output tokens per run.
     pub max_tokens: u64,
     /// Estimated dollars per run; enforced for API keys only.
@@ -113,6 +117,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("default_model", &self.default_model)
             .field("max_turns", &self.max_turns)
             .field("max_minutes", &self.max_minutes)
+            .field("transcript_days", &self.transcript_days)
             .field("max_tokens", &self.max_tokens)
             .field("max_usd", &self.max_usd)
             .field("max_runs", &self.max_runs)
@@ -156,9 +161,13 @@ impl AgentConfig {
                 .trim_end_matches('/')
                 .to_string(),
             upstream_ca: var("TEXDOJO_AGENT_UPSTREAM_CA").map(PathBuf::from),
+            toolchain: PathBuf::from(
+                var("TEXDOJO_AGENT_TOOLCHAIN").unwrap_or_else(|| "/usr/share/texdojo/agent".into()),
+            ),
             default_model: var("TEXDOJO_AGENT_MODEL").unwrap_or_else(|| "claude-opus-5-5".into()),
             max_turns: num("TEXDOJO_AGENT_MAX_TURNS", 100)?,
             max_minutes: num("TEXDOJO_AGENT_MAX_MINUTES", 60)?,
+            transcript_days: num("TEXDOJO_AGENT_TRANSCRIPT_DAYS", 90)?,
             max_tokens: num("TEXDOJO_AGENT_MAX_TOKENS", 2_000_000)?,
             max_usd: num("TEXDOJO_AGENT_MAX_USD", 10.0)?,
             max_runs: num("TEXDOJO_AGENT_MAX_RUNS", 2)?,

@@ -52,6 +52,8 @@ pub struct AppState {
     pub agent_grants: agent::Grants,
     /// Client for the Claude API (gateway and credential checks).
     pub agent_http: reqwest::Client,
+    /// Agent runs in progress.
+    pub agent_runs: agent::runs::Runs,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -162,6 +164,7 @@ async fn main() -> Result<()> {
         mirror_tx,
         agent_grants: agent::Grants::default(),
         agent_http,
+        agent_runs: agent::runs::Runs::default(),
     });
 
     if state.cfg.token.is_none() {
@@ -196,10 +199,20 @@ async fn main() -> Result<()> {
     }
 
     sessions::recover(&state).await;
+    agent::runs::recover(&state).await;
+    if state.cfg.agent.gateway_listen.is_some() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = agent::toolchain::ensure(&st).await {
+                warn!("agent toolchain: {e:#}");
+            }
+        });
+    }
     tokio::spawn(sessions::housekeeping(state.clone()));
     tokio::spawn(mirror::worker(state.clone(), mirror_rx));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(layers::sweeper(state.clone()));
+    tokio::spawn(agent::runs::sweeper(state.clone()));
     if state.cfg.ssh_listen.is_some() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -288,6 +301,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         mirror_tx,
         agent_grants: agent::Grants::default(),
         agent_http,
+        agent_runs: agent::runs::Runs::default(),
     });
     (state, dir)
 }

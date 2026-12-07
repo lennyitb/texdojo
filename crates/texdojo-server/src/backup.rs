@@ -107,6 +107,7 @@ async fn restic(
             tmp_bytes: 256 * 1024 * 1024,
         },
         network: true,
+        network_name: None,
         env,
         tex_prelude: false,
         label: LABEL_BACKUP.into(),

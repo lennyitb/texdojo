@@ -517,6 +517,159 @@ pub struct CredentialCheck {
     pub message: String,
 }
 
+/// Per-run limits; each is capped by the server's own setting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u64>,
+    /// Uncached input + cache writes + output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u64>,
+    /// Estimated dollars; binds API keys only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd: Option<f64>,
+}
+
+/// `POST /documents/{id}/agent/runs`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StartRun {
+    pub prompt: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Continue in this session (yours, on this document) instead of the current one.
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub limits: Option<RunLimits>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    /// Waiting for a free run slot.
+    Queued,
+    Starting,
+    Running,
+    /// Claude finished and nothing was left to do.
+    Done,
+    /// Someone stopped it.
+    Stopped,
+    /// It reached a limit.
+    Limit,
+    Failed,
+    /// The server restarted while it ran.
+    Interrupted,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunStatus::Queued => "queued",
+            RunStatus::Starting => "starting",
+            RunStatus::Running => "running",
+            RunStatus::Done => "done",
+            RunStatus::Stopped => "stopped",
+            RunStatus::Limit => "limit",
+            RunStatus::Failed => "failed",
+            RunStatus::Interrupted => "interrupted",
+        }
+    }
+
+    pub fn parse(s: &str) -> RunStatus {
+        match s {
+            "queued" => RunStatus::Queued,
+            "starting" => RunStatus::Starting,
+            "running" => RunStatus::Running,
+            "done" => RunStatus::Done,
+            "stopped" => RunStatus::Stopped,
+            "limit" => RunStatus::Limit,
+            "interrupted" => RunStatus::Interrupted,
+            _ => RunStatus::Failed,
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        matches!(
+            self,
+            RunStatus::Queued | RunStatus::Starting | RunStatus::Running
+        )
+    }
+}
+
+/// Tokens and estimated cost so far.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunUsage {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub web_searches: u64,
+    /// At standard API prices, whatever the credential.
+    pub cost_usd: f64,
+}
+
+/// Usage of one requester, document or model in a usage report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageGroup {
+    /// Requester id, document id or model name.
+    pub id: String,
+    /// Requester name or document slug (the model name for models).
+    pub name: String,
+    pub runs: u64,
+    #[serde(flatten)]
+    pub usage: RunUsage,
+}
+
+/// Claude usage since a point in time (`GET /agent/usage`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub since: String,
+    pub runs: u64,
+    pub total: RunUsage,
+    pub by_requester: Vec<UsageGroup>,
+    pub by_document: Vec<UsageGroup>,
+    pub by_model: Vec<UsageGroup>,
+}
+
+/// One agent run: a conversation with Claude inside a session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRun {
+    pub id: String,
+    pub document: String,
+    pub slug: String,
+    pub session: String,
+    /// The person the run works for.
+    pub requested_by: String,
+    /// The agent identity its commits are authored by.
+    pub agent: String,
+    pub model: String,
+    pub status: RunStatus,
+    pub prompt: String,
+    pub turns: u32,
+    pub limits: RunLimits,
+    pub usage: RunUsage,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    /// Sequence number of the last event so far.
+    pub last_seq: u64,
+}
+
+/// `POST /agent/runs/{rid}/messages`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunMessage {
+    pub text: String,
+}
+
+/// `POST /agent/runs/{rid}/model`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunModel {
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiError {
     pub error: String,

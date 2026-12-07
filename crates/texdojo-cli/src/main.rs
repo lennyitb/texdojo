@@ -12,11 +12,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use texdojo_api::{
-    always_ignored, main_stem, AddKey, AgentCredential, BackupStatus, Build, BuildRequest,
-    CreateDocument, CreateIdentity, CredentialCheck, CredentialKind, DepsStatus, Document,
-    EndResult, Engine, ExecRequest, FileList, Health, Identity, IdentityCreated, ImageInfo,
-    PackageUsage, RestoreRequest, SaveResult, Session, SetCredential, SshKey, SyncHeader,
-    SyncResult, TagRequest, UpdateDocument, UpdateIdentity, Version, WhoAmI,
+    always_ignored, main_stem, AddKey, AgentCredential, AgentRun, BackupStatus, Build,
+    BuildRequest, CreateDocument, CreateIdentity, CredentialCheck, CredentialKind, DepsStatus,
+    Document, EndResult, Engine, ExecRequest, FileList, Health, Identity, IdentityCreated,
+    ImageInfo, PackageUsage, RestoreRequest, RunMessage, SaveResult, Session, SetCredential,
+    SshKey, StartRun, SyncHeader, SyncResult, TagRequest, UpdateDocument, UpdateIdentity, Version,
+    WhoAmI,
 };
 
 use crate::client::{is_not_found, is_status, Client};
@@ -194,6 +195,27 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// Talk to Claude about a document. `texdojo chat "Tighten the abstract"`
+    /// starts an agent run in the linked document's agent session and follows it;
+    /// its changes wait for review (`texdojo review`).
+    #[command(args_conflicts_with_subcommands = true)]
+    Chat {
+        #[command(subcommand)]
+        cmd: Option<ChatCmd>,
+        /// What to ask.
+        prompt: Vec<String>,
+        /// Document (default: the one linked to this folder).
+        #[arg(long)]
+        doc: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// Continue in this agent session.
+        #[arg(long)]
+        session: Option<String>,
+        /// Start the run and return without following it.
+        #[arg(long)]
+        detach: bool,
+    },
     /// Agent sessions.
     Session {
         #[command(subcommand)]
@@ -229,6 +251,27 @@ enum Cmd {
     },
     /// Check the server and the compile image.
     Status,
+}
+
+#[derive(Subcommand)]
+enum ChatCmd {
+    /// Follow a run (from the start, or after event N).
+    Attach {
+        run: String,
+        #[arg(long)]
+        after: Option<u64>,
+    },
+    /// Send a message to a running run; it joins Claude's current turn.
+    Say { run: String, text: Vec<String> },
+    /// Stop Claude's current turn; the run waits for your next message.
+    Interrupt { run: String },
+    /// End a run (what Claude changed so far is committed).
+    Stop { run: String },
+    /// Recent runs (of one document with --doc).
+    Ls {
+        #[arg(long)]
+        doc: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -303,6 +346,12 @@ enum AgentCmd {
         /// Also send a tiny request to check it.
         #[arg(long)]
         test: bool,
+    },
+    /// Claude usage by person, document and model.
+    Usage {
+        /// How far back: a number of days (`7d`) or an RFC 3339 time.
+        #[arg(long, default_value = "30d")]
+        since: String,
     },
 }
 
@@ -945,6 +994,47 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Agent { cmd } => agent(&client(&cli)?, cmd).await,
+        Cmd::Chat {
+            cmd,
+            prompt,
+            doc,
+            model,
+            session,
+            detach,
+        } => {
+            let c = client(&cli)?;
+            match cmd {
+                Some(cmd) => chat_cmd(&c, cmd).await,
+                None => {
+                    let text = prompt.join(" ");
+                    if text.trim().is_empty() {
+                        bail!("say what Claude should do: texdojo chat \"...\"");
+                    }
+                    let key = doc_key(&c, doc.as_deref())?;
+                    let run: AgentRun = c
+                        .send_json(
+                            Method::POST,
+                            &format!("/documents/{}/agent/runs", enc(&key)),
+                            &StartRun {
+                                prompt: text,
+                                model: model.clone(),
+                                session: session.clone(),
+                                limits: None,
+                            },
+                        )
+                        .await?;
+                    eprintln!(
+                        "texdojo: run {} in session {} ({}); stop it with `texdojo chat stop {}`",
+                        run.id, run.session, run.model, run.id
+                    );
+                    if *detach {
+                        println!("{}", run.id);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    follow_run(&c, &run.id, None).await
+                }
+            }
+        }
         Cmd::Session { cmd } => session(&client(&cli)?, cmd).await,
         Cmd::Review { cmd } => review(&client(&cli)?, cmd.as_ref().unwrap_or(&ReviewCmd::Ls)).await,
         Cmd::Backup { cmd } => {
@@ -1707,8 +1797,204 @@ async fn agent(c: &Client, cmd: &AgentCmd) -> Result<ExitCode> {
                 }
             }
         }
+        AgentCmd::Usage { since } => {
+            let r: texdojo_api::UsageReport =
+                c.get(&format!("/agent/usage?since={}", enc(since))).await?;
+            let line = |name: &str, runs: u64, u: &texdojo_api::RunUsage| {
+                println!(
+                    "{name:<28} {runs:>5} runs {:>6} calls {:>10} in {:>9} out {:>11} cached  ${:.2}",
+                    u.calls,
+                    u.input_tokens + u.cache_write_tokens,
+                    u.output_tokens,
+                    u.cache_read_tokens,
+                    u.cost_usd
+                )
+            };
+            println!("since {}", r.since);
+            line("total", r.runs, &r.total);
+            for (title, groups) in [
+                ("by person", &r.by_requester),
+                ("by document", &r.by_document),
+                ("by model", &r.by_model),
+            ] {
+                if groups.is_empty() {
+                    continue;
+                }
+                println!("\n{title}");
+                for g in groups {
+                    line(&format!("  {}", g.name), g.runs, &g.usage);
+                }
+            }
+            println!("\ncost is at API prices, whatever the credential");
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn chat_cmd(c: &Client, cmd: &ChatCmd) -> Result<ExitCode> {
+    match cmd {
+        ChatCmd::Attach { run, after } => follow_run(c, run, *after).await,
+        ChatCmd::Say { run, text } => {
+            let r: serde_json::Value = c
+                .send_json(
+                    Method::POST,
+                    &format!("/agent/runs/{}/messages", enc(run)),
+                    &RunMessage {
+                        text: text.join(" "),
+                    },
+                )
+                .await?;
+            println!(
+                "{}",
+                if r["queued"] == true {
+                    "sent; Claude will read it during its current turn"
+                } else {
+                    "sent"
+                }
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        ChatCmd::Interrupt { run } => {
+            c.post_unit(&format!("/agent/runs/{}/interrupt", enc(run)))
+                .await?;
+            println!("interrupted; send the next message with `texdojo chat say {run} ...`");
+            Ok(ExitCode::SUCCESS)
+        }
+        ChatCmd::Stop { run } => {
+            c.post_unit(&format!("/agent/runs/{}/stop", enc(run)))
+                .await?;
+            println!("stopping {run}");
+            Ok(ExitCode::SUCCESS)
+        }
+        ChatCmd::Ls { doc } => {
+            let path = match doc {
+                Some(d) => format!("/agent/runs?document={}", enc(d)),
+                None => "/agent/runs".into(),
+            };
+            let runs: Vec<AgentRun> = c.get(&path).await?;
+            for r in runs {
+                println!(
+                    "{}  {:<16} {:<11} {:>3} turns  ${:<7.3} {}  {}",
+                    r.id,
+                    r.slug,
+                    r.status.as_str(),
+                    r.turns,
+                    r.usage.cost_usd,
+                    &r.started_at[..r.started_at.len().min(16)],
+                    first_words(&r.prompt, 50)
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn first_words(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or("");
+    if line.chars().count() <= max {
+        line.to_string()
+    } else {
+        format!("{}…", line.chars().take(max).collect::<String>())
+    }
+}
+
+/// Prints a run's events as a readable conversation until it ends.
+async fn follow_run(c: &Client, run: &str, after: Option<u64>) -> Result<ExitCode> {
+    use std::io::Write as _;
+    let path = match after {
+        Some(a) => format!("/agent/runs/{}/events?after={a}", enc(run)),
+        None => format!("/agent/runs/{}/events", enc(run)),
+    };
+    let mut status = String::new();
+    c.follow(&path, |v| {
+        let mut out = std::io::stdout();
+        match v["type"].as_str().unwrap_or("") {
+            "sdk" => print_sdk(&v["message"]),
+            "user" => {
+                let _ = writeln!(out, "\n> {}\n", v["text"].as_str().unwrap_or(""));
+            }
+            "commit" => eprintln!(
+                "  · committed {} on {}",
+                short(v["commit"].as_str().unwrap_or("")),
+                v["branch"].as_str().unwrap_or("")
+            ),
+            "build" => match v["status"].as_str().unwrap_or("") {
+                "started" => {}
+                s => eprintln!(
+                    "  · build of {}: {s}{}",
+                    short(v["commit"].as_str().unwrap_or("")),
+                    v["message"]
+                        .as_str()
+                        .map(|m| format!(" ({m})"))
+                        .unwrap_or_default()
+                ),
+            },
+            "limit" => eprintln!(
+                "texdojo: the run reached its {} limit",
+                v["limit"].as_str().unwrap_or("?")
+            ),
+            "error" => eprintln!("texdojo: {}", v["message"].as_str().unwrap_or("")),
+            "usage" => {
+                status = format!(
+                    "{} calls, {} output tokens, ≈${:.3} at API prices",
+                    v["calls"],
+                    v["output_tokens"],
+                    v["cost_usd"].as_f64().unwrap_or(0.0)
+                );
+            }
+            "done" => {
+                let usage = if status.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({status})")
+                };
+                eprintln!(
+                    "texdojo: run {}{usage}. Review with `texdojo review`.",
+                    v["status"].as_str().unwrap_or("?")
+                );
+                status = v["status"].as_str().unwrap_or("").to_string();
+                return false;
+            }
+            _ => {}
+        }
+        true
+    })
+    .await?;
+    Ok(if status == "done" || status == "stopped" {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+/// Prints Claude's text and a one-line summary of each tool call.
+fn print_sdk(m: &serde_json::Value) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout();
+    if m["type"] != "assistant" {
+        return;
+    }
+    for block in m["message"]["content"].as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("text") => {
+                let _ = writeln!(out, "{}", block["text"].as_str().unwrap_or(""));
+            }
+            Some("tool_use") => {
+                let input = &block["input"];
+                let what = ["command", "file_path", "pattern", "query", "description"]
+                    .iter()
+                    .find_map(|k| input[*k].as_str())
+                    .unwrap_or("");
+                eprintln!(
+                    "  › {} {}",
+                    block["name"].as_str().unwrap_or("tool"),
+                    first_words(what, 100)
+                );
+            }
+            _ => {}
+        }
+    }
+    let _ = out.flush();
 }
 
 fn cred_kind(c: &AgentCredential) -> &'static str {

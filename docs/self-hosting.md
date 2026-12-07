@@ -145,6 +145,8 @@ texdojo agent credential --test
 
 A subscription token is for your own use: credentials are stored per person, so anyone else who runs agents logs in with their own. Per-run limits are the `TEXDOJO_AGENT_*` settings in `.env.example`.
 
+Then `texdojo chat --doc <slug> "..."` starts a run (see [agents.md](agents.md#claude-runs)). The server image carries the agent toolchain (Node, the Claude Agent SDK and `agentd`, about 600 MB); the server copies it into `<data>/.texdojo/agent/<version>` and mounts it read-only into agent sessions, so the TeX image needs nothing extra.
+
 ## 8. Automatic updates (optional)
 
 CI moves a `deploy` branch to each commit on `main` that passes its checks. A systemd timer on the server checks that branch every 2 minutes and, when it moved, fast-forwards the checkout and runs `docker compose up -d --build`. If the rebuild fails, it rolls the checkout back and restarts the previous version. Nothing reaches into the server: no SSH keys or secrets in GitHub.

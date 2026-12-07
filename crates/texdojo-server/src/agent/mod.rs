@@ -6,6 +6,8 @@ pub mod credentials;
 pub mod gateway;
 pub mod pricing;
 pub mod routes;
+pub mod runs;
+pub mod toolchain;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,6 +15,12 @@ use std::sync::{Arc, Mutex};
 use texdojo_api::CredentialKind;
 
 use crate::auth::hash_token;
+
+/// Where session containers mount the agent toolchain.
+pub const TOOLCHAIN_DIR: &str = "/opt/texdojo-agent";
+/// The agent's home folder: Claude Code's settings and conversation files, kept
+/// per session so a later run (or a restarted container) can resume.
+pub const AGENT_HOME: &str = "/home/texdojo";
 
 /// What a run may spend, checked by the gateway before every call.
 #[derive(Debug, Clone, Copy)]

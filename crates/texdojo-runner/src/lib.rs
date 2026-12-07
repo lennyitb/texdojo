@@ -101,6 +101,9 @@ pub struct RunSpec {
     pub limits: Limits,
     /// Give the container the default bridge network. Off for anything that runs document code.
     pub network: bool,
+    /// Join this (internal) Docker network instead of having none. Agent runs use it
+    /// to reach the model gateway and nothing else. Ignored when `network` is set.
+    pub network_name: Option<String>,
     /// Extra `KEY=value` environment entries.
     pub env: Vec<String>,
     /// Run the TeX prelude (font cache copy) before `cmd`.
@@ -128,6 +131,7 @@ impl RunSpec {
             user: user.into(),
             limits,
             network: false,
+            network_name: None,
             env: Vec::new(),
             tex_prelude: true,
             label: LABEL_RUN.into(),
@@ -230,7 +234,11 @@ impl RunSpec {
                     })
                     .collect(),
             ),
-            network_mode: Some(if self.network { "bridge" } else { "none" }.into()),
+            network_mode: Some(match (&self.network_name, self.network) {
+                (_, true) => "bridge".into(),
+                (Some(n), false) => n.clone(),
+                (None, false) => "none".into(),
+            }),
             readonly_rootfs: Some(true),
             cap_drop: Some(vec!["ALL".into()]),
             security_opt: Some(vec!["no-new-privileges:true".into()]),
@@ -270,7 +278,7 @@ impl RunSpec {
             cmd: Some(cmd),
             working_dir: Some(self.workdir.clone()),
             user: Some(self.user.clone()),
-            network_disabled: Some(!self.network),
+            network_disabled: Some(!self.network && self.network_name.is_none()),
             env: Some(env),
             labels: Some(labels),
             host_config: Some(host_config),

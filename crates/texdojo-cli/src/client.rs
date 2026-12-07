@@ -123,6 +123,17 @@ impl Client {
         Ok(Self::check(resp).await?.json().await?)
     }
 
+    /// POSTs nothing and expects no body back.
+    pub async fn post_unit(&self, path: &str) -> Result<()> {
+        let resp = self
+            .req(Method::POST, path)
+            .send()
+            .await
+            .with_context(|| self.unreachable())?;
+        Self::check(resp).await?;
+        Ok(())
+    }
+
     /// Fetches a file; `None` on 404.
     pub async fn get_bytes(&self, path: &str) -> Result<Option<Vec<u8>>> {
         let resp = self
@@ -191,6 +202,34 @@ impl Client {
             }
         }
         bail!("the server closed the stream before the run finished")
+    }
+
+    /// GETs an ndjson stream and hands each JSON line to `f` until it returns
+    /// false or the stream ends.
+    pub async fn follow(
+        &self,
+        path: &str,
+        mut f: impl FnMut(serde_json::Value) -> bool,
+    ) -> Result<()> {
+        let resp = self
+            .req(Method::GET, path)
+            .send()
+            .await
+            .with_context(|| self.unreachable())?;
+        let mut bytes = Self::check(resp).await?.bytes_stream();
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = bytes.next().await {
+            buf.extend_from_slice(&chunk.context("connection to the server dropped")?);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
+                    if !f(v) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn unreachable(&self) -> String {

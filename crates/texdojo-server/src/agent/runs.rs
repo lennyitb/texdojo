@@ -1,0 +1,1358 @@
+//! Agent runs: one Claude conversation inside a session container.
+//!
+//! The server starts agentd (see `agent/agentd.mjs`) with `docker exec`, feeds it
+//! the person's messages on stdin, and turns what comes back into numbered events:
+//! the SDK's own messages as-is, plus `commit` and `build` after every turn, and
+//! `status`/`limit`/`error`/`done`. Every event is appended to
+//! `agent/runs/<run>.ndjson` in the data folder, so a client can replay a run
+//! from any point and then follow it live.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use axum::http::StatusCode;
+use bollard::container::LogOutput;
+use futures_util::StreamExt;
+use serde_json::{json, Map, Value};
+use texdojo_api::{AgentRun, CredentialKind, Event, RunLimits, RunStatus, RunUsage, StartRun};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{info, warn};
+
+use super::{credentials, toolchain, Budget, Grant, AGENT_HOME, TOOLCHAIN_DIR};
+use crate::api::{ApiResult, AppError};
+use crate::auth::Caller;
+use crate::db::{self, DocRow, IdentityRow, SessionRow};
+use crate::{builds, sessions, SharedState};
+
+/// How long a run may keep going after it was asked to stop.
+const STOP_GRACE: Duration = Duration::from_secs(30);
+
+/// Runs that may wait for a slot, beyond those running.
+const MAX_QUEUED: usize = 20;
+
+/// Largest prompt or message accepted.
+const MAX_MESSAGE: usize = 200_000;
+
+// ---------------------------------------------------------------- database
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct RunRow {
+    pub id: String,
+    pub document_id: String,
+    pub session_id: String,
+    pub requested_by: String,
+    pub identity_id: String,
+    pub model: String,
+    pub status: String,
+    pub prompt: String,
+    #[allow(dead_code)] // read through SELECT *; runs resume from it in SQL
+    pub sdk_session_id: Option<String>,
+    pub turns: i64,
+    pub limits: String,
+    pub error: Option<String>,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+}
+
+pub async fn get_row(pool: &sqlx::SqlitePool, id: &str) -> Result<Option<RunRow>> {
+    Ok(sqlx::query_as("SELECT * FROM agent_runs WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+pub async fn list_rows(
+    pool: &sqlx::SqlitePool,
+    document: Option<&str>,
+    limit: i64,
+) -> Result<Vec<RunRow>> {
+    Ok(match document {
+        Some(d) => {
+            sqlx::query_as(
+                "SELECT * FROM agent_runs WHERE document_id = ? ORDER BY started_at DESC LIMIT ?",
+            )
+            .bind(d)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as("SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT ?")
+                .bind(limit)
+                .fetch_all(pool)
+                .await?
+        }
+    })
+}
+
+async fn set_status(state: &SharedState, id: &str, status: RunStatus, error: Option<&str>) {
+    let ended = (!status.is_live()).then(db::now);
+    let r = sqlx::query(
+        "UPDATE agent_runs SET status = ?, error = COALESCE(?, error), ended_at = COALESCE(?, ended_at) WHERE id = ?",
+    )
+    .bind(status.as_str())
+    .bind(error)
+    .bind(ended)
+    .bind(id)
+    .execute(&state.db)
+    .await;
+    if let Err(e) = r {
+        warn!(run = id, "updating run status: {e}");
+    }
+}
+
+pub async fn usage_of(pool: &sqlx::SqlitePool, run: &str) -> Result<RunUsage> {
+    let r: (i64, i64, i64, i64, i64, i64, f64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+           COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_write_tokens), 0),
+           COALESCE(SUM(web_searches), 0), COALESCE(SUM(cost_usd), 0.0)
+         FROM agent_usage WHERE run_id = ?",
+    )
+    .bind(run)
+    .fetch_one(pool)
+    .await?;
+    Ok(RunUsage {
+        calls: r.0 as u64,
+        input_tokens: r.1 as u64,
+        output_tokens: r.2 as u64,
+        cache_read_tokens: r.3 as u64,
+        cache_write_tokens: r.4 as u64,
+        web_searches: r.5 as u64,
+        cost_usd: r.6,
+    })
+}
+
+type UsageSums = (i64, i64, i64, i64, i64, i64, i64, f64);
+type UsageGroupRow = (String, String, i64, i64, i64, i64, i64, i64, i64, f64);
+
+fn sums_to_usage(r: &UsageSums) -> RunUsage {
+    RunUsage {
+        calls: r.0 as u64,
+        input_tokens: r.2 as u64,
+        output_tokens: r.3 as u64,
+        cache_read_tokens: r.4 as u64,
+        cache_write_tokens: r.5 as u64,
+        web_searches: r.6 as u64,
+        cost_usd: r.7,
+    }
+}
+
+/// Usage since `since` (RFC 3339, UTC), optionally only one requester's.
+pub async fn usage_report(
+    pool: &sqlx::SqlitePool,
+    since: &str,
+    requester: Option<&str>,
+) -> Result<texdojo_api::UsageReport> {
+    const SUMS: &str = "COUNT(*), COUNT(DISTINCT u.run_id), COALESCE(SUM(u.input_tokens), 0),
+        COALESCE(SUM(u.output_tokens), 0), COALESCE(SUM(u.cache_read_tokens), 0),
+        COALESCE(SUM(u.cache_write_tokens), 0), COALESCE(SUM(u.web_searches), 0),
+        COALESCE(SUM(u.cost_usd), 0.0)";
+    const WHERE: &str = "WHERE u.at >= ?1 AND (?2 IS NULL OR u.requester_id = ?2)";
+    let total: UsageSums = sqlx::query_as(&format!("SELECT {SUMS} FROM agent_usage u {WHERE}"))
+        .bind(since)
+        .bind(requester)
+        .fetch_one(pool)
+        .await?;
+    let group = |key: &str, name: &str, join: &str| {
+        format!(
+            "SELECT {key}, COALESCE({name}, {key}), {SUMS} FROM agent_usage u {join} {WHERE}
+             GROUP BY {key} ORDER BY SUM(u.cost_usd) DESC"
+        )
+    };
+    let mut groups = Vec::new();
+    for sql in [
+        group(
+            "u.requester_id",
+            "i.name",
+            "LEFT JOIN identities i ON i.id = u.requester_id",
+        ),
+        group(
+            "u.document_id",
+            "d.slug",
+            "LEFT JOIN documents d ON d.id = u.document_id",
+        ),
+        group("u.model", "NULL", ""),
+    ] {
+        let rows: Vec<UsageGroupRow> = sqlx::query_as(&sql)
+            .bind(since)
+            .bind(requester)
+            .fetch_all(pool)
+            .await?;
+        groups.push(
+            rows.into_iter()
+                .map(|r| texdojo_api::UsageGroup {
+                    id: r.0,
+                    name: r.1,
+                    runs: r.3 as u64,
+                    usage: sums_to_usage(&(r.2, r.3, r.4, r.5, r.6, r.7, r.8, r.9)),
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let by_model = groups.pop().unwrap_or_default();
+    let by_document = groups.pop().unwrap_or_default();
+    let by_requester = groups.pop().unwrap_or_default();
+    Ok(texdojo_api::UsageReport {
+        since: since.to_string(),
+        runs: total.1 as u64,
+        total: sums_to_usage(&total),
+        by_requester,
+        by_document,
+        by_model,
+    })
+}
+
+/// Marks runs that were live when the server stopped. Their sessions come back
+/// up on their own; the conversation can be picked up by starting a new run in
+/// the same session, which resumes it.
+pub async fn recover(state: &SharedState) {
+    let rows: Vec<RunRow> = match sqlx::query_as(
+        "SELECT * FROM agent_runs WHERE status IN ('queued', 'starting', 'running')",
+    )
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("listing agent runs: {e:#}");
+            return;
+        }
+    };
+    for r in rows {
+        set_status(
+            state,
+            &r.id,
+            RunStatus::Interrupted,
+            Some("the server restarted during the run; start a new run in the same session to continue"),
+        )
+        .await;
+        let _ = append_raw(state, &r.id, "done", json!({"status": "interrupted"}));
+    }
+}
+
+/// Removes transcripts of runs that ended more than `days` ago. The runs and
+/// their usage stay in the database.
+pub async fn sweep_transcripts(state: &SharedState, days: u64) -> Result<usize> {
+    let cutoff = (time::OffsetDateTime::now_utc() - time::Duration::days(days as i64))
+        .format(&time::format_description::well_known::Rfc3339)?;
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM agent_runs WHERE ended_at IS NOT NULL AND ended_at < ?")
+            .bind(&cutoff)
+            .fetch_all(&state.db)
+            .await?;
+    let mut n = 0;
+    for id in ids {
+        match std::fs::remove_file(transcript_path(state, &id)) {
+            Ok(()) => n += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(run = %id, "removing transcript: {e}"),
+        }
+    }
+    Ok(n)
+}
+
+/// Daily cleanup: old transcripts (TEXDOJO_AGENT_TRANSCRIPT_DAYS) and old
+/// agent toolchains.
+pub async fn sweeper(state: SharedState) {
+    let days = state.cfg.agent.transcript_days;
+    tokio::time::sleep(Duration::from_secs(900)).await;
+    loop {
+        let swept = if days == 0 {
+            Ok(0)
+        } else {
+            sweep_transcripts(&state, days).await
+        };
+        match swept {
+            Ok(0) => {}
+            Ok(n) => info!("removed {n} agent run transcript(s) older than {days} days"),
+            Err(e) => warn!("agent transcript sweep failed: {e:#}"),
+        }
+        match toolchain::prune(&state).await {
+            Ok(0) => {}
+            Ok(n) => info!("removed {n} old agent toolchain(s)"),
+            Err(e) => warn!("agent toolchain cleanup failed: {e:#}"),
+        }
+        tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+    }
+}
+
+// ---------------------------------------------------------------- live runs
+
+/// A run in progress.
+pub struct RunHandle {
+    pub id: String,
+    pub document_id: String,
+    pub session_id: String,
+    input: mpsc::UnboundedSender<String>,
+    events: broadcast::Sender<Arc<Value>>,
+    seq: AtomicU64,
+    log: Mutex<Option<std::fs::File>>,
+    stop_requested: AtomicBool,
+    /// Wakes a queued run that is stopped before it gets a slot.
+    stop_notify: tokio::sync::Notify,
+    limit_hit: Mutex<Option<String>>,
+    agent_failed: Mutex<Option<String>>,
+    in_turn: AtomicBool,
+    finishing: AtomicBool,
+    last_message: Mutex<String>,
+    pub grant: Arc<Grant>,
+}
+
+impl RunHandle {
+    /// Records an event: numbered, appended to the transcript, sent to followers.
+    pub fn emit(&self, kind: &str, body: Value) -> u64 {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let v = event_value(seq, kind, body);
+        if let Some(f) = self.log.lock().unwrap().as_mut() {
+            let mut line = serde_json::to_vec(&v).unwrap_or_default();
+            line.push(b'\n');
+            if let Err(e) = f.write_all(&line) {
+                warn!(run = %self.id, "writing transcript: {e}");
+            }
+        }
+        let _ = self.events.send(Arc::new(v));
+        seq
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.seq.load(Ordering::SeqCst)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Value>> {
+        self.events.subscribe()
+    }
+
+    fn send(&self, msg: Value) -> bool {
+        self.input.send(msg.to_string()).is_ok()
+    }
+
+    /// Passes a message to Claude; it joins the current turn if there is one.
+    pub fn message(&self, text: &str) -> ApiResult<bool> {
+        if self.finishing.load(Ordering::SeqCst) {
+            return Err(AppError::new(
+                StatusCode::CONFLICT,
+                "this run has finished; start a new run to continue the conversation",
+            ));
+        }
+        check_text(text)?;
+        *self.last_message.lock().unwrap() = text.to_string();
+        let queued = self.in_turn.swap(true, Ordering::SeqCst);
+        self.emit("user", json!({"text": text}));
+        self.send(json!({"type": "user", "text": text}));
+        Ok(queued)
+    }
+
+    pub fn interrupt(&self) {
+        self.send(json!({"type": "interrupt"}));
+    }
+
+    pub fn set_model(&self, model: &str) {
+        self.send(json!({"type": "model", "model": model}));
+    }
+
+    pub fn stop(&self) {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        self.stop_notify.notify_one();
+        self.send(json!({"type": "stop"}));
+    }
+}
+
+fn event_value(seq: u64, kind: &str, body: Value) -> Value {
+    let mut m = Map::new();
+    m.insert("seq".into(), json!(seq));
+    m.insert("type".into(), json!(kind));
+    m.insert("at".into(), json!(db::now()));
+    if let Value::Object(b) = body {
+        for (k, v) in b {
+            m.entry(k).or_insert(v);
+        }
+    }
+    Value::Object(m)
+}
+
+pub fn transcript_path(state: &SharedState, run: &str) -> std::path::PathBuf {
+    state
+        .cfg
+        .data_dir
+        .join("agent")
+        .join("runs")
+        .join(format!("{run}.ndjson"))
+}
+
+/// Appends an event to a run that isn't live (recovery, failed starts).
+fn append_raw(state: &SharedState, run: &str, kind: &str, body: Value) -> Result<()> {
+    let path = transcript_path(state, run);
+    let seq = read_events(&path, 0)?
+        .last()
+        .map_or(0, |v| v["seq"].as_u64().unwrap_or(0))
+        + 1;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let mut line = serde_json::to_vec(&event_value(seq, kind, body))?;
+    line.push(b'\n');
+    f.write_all(&line)?;
+    Ok(())
+}
+
+/// Events after `after` from a transcript file.
+pub fn read_events(path: &std::path::Path, after: u64) -> Result<Vec<Value>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["seq"].as_u64().unwrap_or(0) > after)
+        .collect())
+}
+
+/// Live runs by id.
+#[derive(Default)]
+pub struct Runs {
+    live: Mutex<HashMap<String, Arc<RunHandle>>>,
+    /// Slots for running agentd; runs beyond them wait in line.
+    slots: std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+}
+
+impl Runs {
+    fn slots(&self, max: usize) -> Arc<tokio::sync::Semaphore> {
+        self.slots
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(max.max(1))))
+            .clone()
+    }
+    pub fn get(&self, id: &str) -> Option<Arc<RunHandle>> {
+        self.live.lock().unwrap().get(id).cloned()
+    }
+    fn count(&self) -> usize {
+        self.live.lock().unwrap().len()
+    }
+    fn in_session(&self, sid: &str) -> Option<String> {
+        self.live
+            .lock()
+            .unwrap()
+            .values()
+            .find(|h| h.session_id == sid)
+            .map(|h| h.id.clone())
+    }
+    fn insert(&self, h: Arc<RunHandle>) {
+        self.live.lock().unwrap().insert(h.id.clone(), h);
+    }
+    fn remove(&self, id: &str) {
+        self.live.lock().unwrap().remove(id);
+    }
+}
+
+// ---------------------------------------------------------------- starting
+
+fn check_text(text: &str) -> ApiResult<()> {
+    if text.trim().is_empty() {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "the message is empty",
+        ));
+    }
+    if text.len() > MAX_MESSAGE {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "the message is too long",
+        ));
+    }
+    Ok(())
+}
+
+pub fn valid_model(m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 80
+        && m.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c))
+}
+
+/// The agent identity that authors a requester's runs: `claude` for the owner.
+pub async fn agent_identity(state: &SharedState, requester: &Caller) -> Result<Caller> {
+    let id = format!("claude-{}", requester.id);
+    let existing: Option<IdentityRow> = sqlx::query_as("SELECT * FROM identities WHERE id = ?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await?;
+    if let Some(r) = existing {
+        return Ok(Caller::from_row(&r));
+    }
+    let base = if requester.id == db::OWNER_ID {
+        "claude".to_string()
+    } else {
+        format!("claude-{}", requester.name)
+    };
+    for name in [base.clone(), format!("{base}-agent"), id.clone()] {
+        let row = IdentityRow {
+            id: id.clone(),
+            name,
+            kind: "agent".into(),
+            token_hash: None,
+            documents: "[\"*\"]".into(),
+            created_at: db::now(),
+        };
+        if db::insert_identity(&state.db, &row).await.is_ok() {
+            return Ok(Caller::from_row(&row));
+        }
+    }
+    anyhow::bail!("could not create the agent identity {id}")
+}
+
+fn clamp_limits(state: &SharedState, req: Option<RunLimits>) -> RunLimits {
+    let c = &state.cfg.agent;
+    let r = req.unwrap_or_default();
+    RunLimits {
+        turns: Some(r.turns.unwrap_or(c.max_turns).clamp(1, c.max_turns)),
+        minutes: Some(r.minutes.unwrap_or(c.max_minutes).clamp(1, c.max_minutes)),
+        tokens: Some(r.tokens.unwrap_or(c.max_tokens).clamp(1, c.max_tokens)),
+        usd: Some(r.usd.unwrap_or(c.max_usd).clamp(0.0, c.max_usd)),
+    }
+}
+
+fn system_append(doc: &DocRow) -> String {
+    format!(
+        "You are working in TeX dojo, on the LaTeX document \"{title}\" (slug `{slug}`). \
+/work is your private copy of it, on its own branch; TeX dojo commits /work after each of \
+your turns and builds the PDF, and the person reviews your changes before they reach the \
+main line, so don't run git commit or `texdojo end`. The main file is `{main}` and the \
+engine is {engine}; to check your work, run `latexmk -{engine_flag} -interaction=nonstopmode \
+-outdir=/tmp/build {main}` and read the log. There is no network besides the Claude API. \
+To add TeX, Python or apt packages, edit texdojo.toml and run `texdojo deps apply`. \
+Keep the document compiling.",
+        title = doc.title,
+        slug = doc.slug,
+        main = doc.main,
+        engine = doc.engine,
+        engine_flag = match doc.engine.as_str() {
+            "pdflatex" => "pdf",
+            "xelatex" => "xelatex",
+            _ => "lualatex",
+        },
+    )
+}
+
+/// Starts a run: opens (or reuses) the requester's agent session on the
+/// document, issues a gateway token, and starts agentd in the container.
+pub async fn start(
+    state: &SharedState,
+    caller: &Caller,
+    doc: &DocRow,
+    req: StartRun,
+) -> ApiResult<AgentRun> {
+    // Runs are started by people, on whose credential they run.
+    caller.require_owner()?;
+    if !caller.may_open(doc) {
+        return Err(AppError::not_found());
+    }
+    check_text(&req.prompt)?;
+    let unavailable = |m: &str| AppError::new(StatusCode::SERVICE_UNAVAILABLE, m.to_string());
+    let Some(key) = state.cfg.agent.secret_key.as_ref() else {
+        return Err(unavailable(
+            "set TEXDOJO_SECRET_KEY on the server so it can hold a Claude credential",
+        ));
+    };
+    if state.cfg.agent.network.is_none() || state.cfg.agent.gateway_listen.is_none() {
+        return Err(unavailable(
+            "agent runs need TEXDOJO_AGENT_NETWORK and the model gateway (see docker-compose.yml)",
+        ));
+    }
+    let Some(cred) = credentials::load(&state.db, key, &caller.id).await? else {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "no Claude credential is stored; run `texdojo agent login`",
+        ));
+    };
+    toolchain::version(&state.cfg.agent.toolchain).map_err(|e| unavailable(&format!("{e:#}")))?;
+    let model = req
+        .model
+        .clone()
+        .unwrap_or_else(|| state.cfg.agent.default_model.clone());
+    if !valid_model(&model) {
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "invalid model name"));
+    }
+    if state.agent_runs.count() >= state.cfg.agent.max_runs.max(1) + MAX_QUEUED {
+        return Err(unavailable(&format!(
+            "{} agent runs are going or queued; stop one or wait",
+            state.agent_runs.count()
+        )));
+    }
+
+    let agent = agent_identity(state, caller).await?;
+    let session = match &req.session {
+        Some(sid) => {
+            let s = db::get_session(&state.db, sid)
+                .await?
+                .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such session"))?;
+            if s.document_id != doc.id
+                || s.identity_id != agent.id
+                || !s.agent
+                || s.status() != texdojo_api::SessionStatus::Active
+            {
+                return Err(AppError::new(
+                    StatusCode::CONFLICT,
+                    "that session is not an open agent session of yours on this document",
+                ));
+            }
+            if state.sessions.get(&s.id).is_none() {
+                return Err(unavailable("that session's container is not running"));
+            }
+            s
+        }
+        None => sessions::open_with(state, &agent, doc, true).await?,
+    };
+    if !session.agent {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            "the agent's open session on this document was not started for runs; end it first",
+        ));
+    }
+    if let Some(other) = state.agent_runs.in_session(&session.id) {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!("run {other} is still going in this session; send it a message instead"),
+        ));
+    }
+    let live_session = state
+        .sessions
+        .get(&session.id)
+        .ok_or_else(|| unavailable("the session's container is not running"))?;
+    let container = session
+        .container_id
+        .clone()
+        .ok_or_else(|| unavailable("the session has no container"))?;
+    let resume: Option<String> = sqlx::query_scalar(
+        "SELECT sdk_session_id FROM agent_runs WHERE session_id = ? AND sdk_session_id IS NOT NULL
+         ORDER BY started_at DESC LIMIT 1",
+    )
+    .bind(&session.id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let limits = clamp_limits(state, req.limits);
+    let rid = format!("run_{}", &db::new_id()[..16]);
+    // A slot right away, or the run waits in line (TEXDOJO_AGENT_MAX_RUNS).
+    let slot = state
+        .agent_runs
+        .slots(state.cfg.agent.max_runs)
+        .try_acquire_owned()
+        .ok();
+    let first_status = if slot.is_some() {
+        RunStatus::Starting
+    } else {
+        RunStatus::Queued
+    };
+    let row = RunRow {
+        id: rid.clone(),
+        document_id: doc.id.clone(),
+        session_id: session.id.clone(),
+        requested_by: caller.id.clone(),
+        identity_id: agent.id.clone(),
+        model: model.clone(),
+        status: first_status.as_str().into(),
+        prompt: req.prompt.clone(),
+        sdk_session_id: None,
+        turns: 0,
+        limits: serde_json::to_string(&limits)?,
+        error: None,
+        started_at: db::now(),
+        ended_at: None,
+    };
+    sqlx::query(
+        "INSERT INTO agent_runs (id, document_id, session_id, requested_by, identity_id, model, status,
+           prompt, turns, limits, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+    )
+    .bind(&row.id)
+    .bind(&row.document_id)
+    .bind(&row.session_id)
+    .bind(&row.requested_by)
+    .bind(&row.identity_id)
+    .bind(&row.model)
+    .bind(&row.status)
+    .bind(&row.prompt)
+    .bind(&row.limits)
+    .bind(&row.started_at)
+    .execute(&state.db)
+    .await?;
+
+    let (token, grant) = state.agent_grants.issue(Grant {
+        run_id: rid.clone(),
+        document_id: doc.id.clone(),
+        requester_id: caller.id.clone(),
+        budget: Budget {
+            max_tokens: limits.tokens.unwrap_or(state.cfg.agent.max_tokens),
+            max_usd: limits.usd.unwrap_or(state.cfg.agent.max_usd),
+        },
+        spent: Default::default(),
+    });
+
+    let config = json!({
+        "model": model,
+        "resume": resume,
+        "maxTurns": limits.turns,
+        "maxBudgetUsd": (cred.kind == CredentialKind::ApiKey).then_some(limits.usd),
+        "webSearch": state.cfg.agent.web_search,
+        "systemAppend": system_append(doc),
+    });
+    let env = vec![
+        format!("HOME={AGENT_HOME}"),
+        format!("ANTHROPIC_BASE_URL={}", state.cfg.agent.gateway_url),
+        format!("ANTHROPIC_API_KEY={token}"),
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1".into(),
+        "DISABLE_AUTOUPDATER=1".into(),
+        "DISABLE_TELEMETRY=1".into(),
+        "DISABLE_ERROR_REPORTING=1".into(),
+        format!("AGENTD_CONFIG={config}"),
+    ];
+    let dir = transcript_path(state, &rid);
+    std::fs::create_dir_all(dir.parent().context("transcript folder")?)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&dir)?;
+    let (input, input_rx) = mpsc::unbounded_channel();
+    let (events, _) = broadcast::channel(1024);
+    let handle = Arc::new(RunHandle {
+        id: rid.clone(),
+        document_id: doc.id.clone(),
+        session_id: session.id.clone(),
+        input,
+        events,
+        seq: AtomicU64::new(0),
+        log: Mutex::new(Some(log)),
+        stop_requested: AtomicBool::new(false),
+        stop_notify: tokio::sync::Notify::new(),
+        limit_hit: Mutex::new(None),
+        agent_failed: Mutex::new(None),
+        in_turn: AtomicBool::new(false),
+        finishing: AtomicBool::new(false),
+        last_message: Mutex::new(String::new()),
+        grant,
+    });
+    state.agent_runs.insert(handle.clone());
+    handle.emit(
+        "status",
+        json!({"status": first_status.as_str(), "session": session.id, "model": row.model, "resume": resume.is_some()}),
+    );
+    handle.message(&req.prompt)?;
+    info!(run = %rid, doc = %doc.slug, session = %session.id, queued = slot.is_none(), "agent run started");
+
+    let ctx = Drive {
+        state: state.clone(),
+        handle: handle.clone(),
+        doc: doc.clone(),
+        session,
+        requester: caller.name.clone(),
+        kind: cred.kind,
+        minutes: limits.minutes.unwrap_or(state.cfg.agent.max_minutes),
+        container,
+        builds: Mutex::new(Vec::new()),
+        _conn: sessions::Connection::new(live_session),
+    };
+    tokio::spawn(launch(ctx, slot, env, input_rx));
+    let row = get_row(&state.db, &rid).await?.unwrap_or(row);
+    Ok(to_api(state, &row).await?)
+}
+
+/// Waits for a slot (unless the run already has one), then starts agentd and
+/// drives the run. A run stopped while it waits ends without starting.
+async fn launch(
+    ctx: Drive,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    env: Vec<String>,
+    input_rx: mpsc::UnboundedReceiver<String>,
+) {
+    let h = ctx.handle.clone();
+    let state = ctx.state.clone();
+    let slot = match slot {
+        Some(s) => s,
+        None => {
+            let slots = state.agent_runs.slots(state.cfg.agent.max_runs);
+            let acquired = tokio::select! {
+                s = slots.acquire_owned() => s.ok(),
+                _ = h.stop_notify.notified() => None,
+            };
+            match acquired {
+                Some(s) if !h.stop_requested.load(Ordering::SeqCst) => {
+                    set_status(&state, &h.id, RunStatus::Starting, None).await;
+                    h.emit("status", json!({"status": "starting"}));
+                    s
+                }
+                _ => return end_unstarted(&ctx, RunStatus::Stopped, None).await,
+            }
+        }
+    };
+    let exec = match texdojo_runner::exec_attached(
+        &state.docker,
+        &ctx.container,
+        vec![
+            format!("{TOOLCHAIN_DIR}/node"),
+            format!("{TOOLCHAIN_DIR}/agentd.mjs"),
+        ],
+        &state.cfg.run_user,
+        texdojo_runner::WORKDIR,
+        false,
+        env,
+    )
+    .await
+    {
+        Ok(e) => e,
+        Err(e) => {
+            let msg = format!("could not start agentd: {e:#}");
+            return end_unstarted(&ctx, RunStatus::Failed, Some(&msg)).await;
+        }
+    };
+    drive(ctx, exec, input_rx).await;
+    drop(slot);
+}
+
+/// Ends a run that never started agentd.
+async fn end_unstarted(ctx: &Drive, status: RunStatus, error: Option<&str>) {
+    let h = &ctx.handle;
+    let state = &ctx.state;
+    h.finishing.store(true, Ordering::SeqCst);
+    state.agent_grants.revoke_run(&h.id);
+    set_status(state, &h.id, status, error).await;
+    if let Some(e) = error {
+        warn!(run = %h.id, "agent run failed: {e}");
+        h.emit("error", json!({"message": e}));
+    }
+    h.emit("done", json!({"status": status.as_str(), "limit": null}));
+    state.agent_runs.remove(&h.id);
+    *h.log.lock().unwrap() = None;
+    info!(run = %h.id, status = status.as_str(), "agent run ended before it started");
+}
+
+// ---------------------------------------------------------------- driving
+
+struct Drive {
+    state: SharedState,
+    handle: Arc<RunHandle>,
+    doc: DocRow,
+    session: SessionRow,
+    requester: String,
+    kind: CredentialKind,
+    minutes: u64,
+    container: String,
+    /// Builds of this run's commits; the run reports them before it's done.
+    builds: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Keeps the session from ending as idle while the run goes.
+    _conn: sessions::Connection,
+}
+
+async fn drive(
+    ctx: Drive,
+    exec: texdojo_runner::Exec,
+    mut input_rx: mpsc::UnboundedReceiver<String>,
+) {
+    let h = ctx.handle.clone();
+    let state = ctx.state.clone();
+    let mut stdin = exec.input;
+    let writer = tokio::spawn(async move {
+        while let Some(line) = input_rx.recv().await {
+            if stdin.write_all(line.as_bytes()).await.is_err()
+                || stdin.write_all(b"\n").await.is_err()
+                || stdin.flush().await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = stdin.shutdown().await;
+    });
+
+    set_status(&state, &h.id, RunStatus::Running, None).await;
+    let mut output = exec.output;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(ctx.minutes * 60);
+    let mut stopping_since: Option<tokio::time::Instant> = None;
+    let mut failure: Option<String> = None;
+    let mut exited = false;
+
+    while !exited {
+        let next = match tokio::time::timeout_at(deadline, output.next()).await {
+            Ok(n) => n,
+            Err(_) => {
+                if stopping_since.is_none() {
+                    *h.limit_hit.lock().unwrap() = Some("minutes".into());
+                    h.emit("limit", json!({"limit": "minutes", "minutes": ctx.minutes}));
+                    h.stop();
+                    stopping_since = Some(tokio::time::Instant::now());
+                    deadline = tokio::time::Instant::now() + STOP_GRACE;
+                    continue;
+                }
+                warn!(run = %h.id, "agentd did not stop in time; terminating it");
+                terminate(&state, &ctx.container).await;
+                failure.get_or_insert_with(|| "the run had to be terminated".into());
+                break;
+            }
+        };
+        let chunk = match next {
+            None => break,
+            Some(Err(e)) => {
+                failure = Some(format!("lost the connection to agentd: {e}"));
+                break;
+            }
+            Some(Ok(LogOutput::StdOut { message })) | Some(Ok(LogOutput::Console { message })) => {
+                message
+            }
+            Some(Ok(LogOutput::StdErr { message })) => {
+                let text = String::from_utf8_lossy(&message);
+                h.emit("stderr", json!({"text": truncate(&text, 4000)}));
+                continue;
+            }
+            Some(Ok(_)) => continue,
+        };
+        buf.extend_from_slice(&chunk);
+        while let Some(i) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=i).collect();
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+                let text = String::from_utf8_lossy(&line);
+                if !text.trim().is_empty() {
+                    h.emit("stderr", json!({"text": truncate(text.trim_end(), 4000)}));
+                }
+                continue;
+            };
+            if let Some(msg) = v.get("sdk") {
+                on_sdk(&ctx, msg).await;
+            } else if let Some(a) = v.get("agentd") {
+                if on_agentd(&ctx, a).await {
+                    exited = true;
+                }
+            }
+        }
+        if h.stop_requested.load(Ordering::SeqCst) && stopping_since.is_none() {
+            stopping_since = Some(tokio::time::Instant::now());
+            deadline = deadline.min(tokio::time::Instant::now() + STOP_GRACE);
+        }
+    }
+
+    h.finishing.store(true, Ordering::SeqCst);
+    writer.abort();
+    // Whatever Claude left after its last turn (say, when stopped mid-turn).
+    commit_turn(&ctx, "Claude: work when the run ended").await;
+    state.agent_grants.revoke_run(&h.id);
+    // Report the last turn's build before the run is done.
+    let pending: Vec<_> = std::mem::take(&mut *ctx.builds.lock().unwrap());
+    let wait = state.cfg.limits.timeout + Duration::from_secs(120);
+    for b in pending {
+        let _ = tokio::time::timeout(wait, b).await;
+    }
+
+    let limit = h.limit_hit.lock().unwrap().clone();
+    if failure.is_none() && limit.is_none() && !h.stop_requested.load(Ordering::SeqCst) {
+        failure = h.agent_failed.lock().unwrap().clone();
+    }
+    let status = if let Some(f) = &failure {
+        if limit.is_some() {
+            RunStatus::Limit
+        } else {
+            warn!(run = %h.id, "agent run failed: {f}");
+            RunStatus::Failed
+        }
+    } else if limit.is_some() {
+        RunStatus::Limit
+    } else if h.stop_requested.load(Ordering::SeqCst) {
+        RunStatus::Stopped
+    } else {
+        RunStatus::Done
+    };
+    set_status(&state, &h.id, status, failure.as_deref()).await;
+    if let Some(f) = &failure {
+        h.emit("error", json!({"message": f}));
+    }
+    let usage = usage_of(&state.db, &h.id).await.unwrap_or_default();
+    h.emit("usage", serde_json::to_value(&usage).unwrap_or_default());
+    h.emit("done", json!({"status": status.as_str(), "limit": limit}));
+    state.agent_runs.remove(&h.id);
+    *h.log.lock().unwrap() = None;
+    info!(run = %h.id, status = status.as_str(), "agent run ended");
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+async fn on_sdk(ctx: &Drive, msg: &Value) {
+    let h = &ctx.handle;
+    if msg["type"] == "system" && msg["subtype"] == "init" {
+        if let Some(sid) = msg["session_id"].as_str() {
+            let _ = sqlx::query(
+                "UPDATE agent_runs SET sdk_session_id = ? WHERE id = ? AND sdk_session_id IS NULL",
+            )
+            .bind(sid)
+            .bind(&h.id)
+            .execute(&ctx.state.db)
+            .await;
+        }
+    }
+    h.emit("sdk", json!({"message": msg}));
+}
+
+/// Handles one agentd event; true once agentd has exited.
+async fn on_agentd(ctx: &Drive, a: &Value) -> bool {
+    let h = &ctx.handle;
+    let event = a["event"].as_str().unwrap_or("");
+    match event {
+        "ready" => {
+            h.emit("status", json!({"status": "running"}));
+        }
+        "turn_end" => {
+            h.in_turn
+                .store(!a["idle"].as_bool().unwrap_or(true), Ordering::SeqCst);
+            let _ = sqlx::query("UPDATE agent_runs SET turns = turns + 1 WHERE id = ?")
+                .bind(&h.id)
+                .execute(&ctx.state.db)
+                .await;
+            h.emit(
+                "turn_end",
+                json!({"subtype": a["subtype"], "interrupted": a["interrupted"], "idle": a["idle"]}),
+            );
+            let last = h.last_message.lock().unwrap().clone();
+            commit_turn(ctx, &format!("Claude: {}", first_line(&last, 60))).await;
+            let spent = *h.grant.spent.lock().unwrap();
+            h.emit(
+                "usage",
+                json!({"calls": spent.calls, "input_tokens": spent.input_tokens,
+                       "output_tokens": spent.output_tokens, "cache_read_tokens": spent.cache_read_tokens,
+                       "cache_write_tokens": spent.cache_write_tokens, "web_searches": spent.web_searches,
+                       "cost_usd": spent.cost_usd}),
+            );
+            if let Some(hit) = h.grant.limit_hit(ctx.kind) {
+                *h.limit_hit.lock().unwrap() = Some(hit.as_str().into());
+                h.emit("limit", json!({"limit": hit.as_str()}));
+                h.stop();
+            }
+            if a["subtype"] == "error_max_turns" {
+                *h.limit_hit.lock().unwrap() = Some("turns".into());
+                h.emit("limit", json!({"limit": "turns"}));
+            }
+        }
+        "exit" => {
+            if a["reason"] == "error" {
+                *h.agent_failed.lock().unwrap() = Some("Claude Code stopped with an error".into());
+            }
+            return true;
+        }
+        "stderr" => {
+            h.emit("stderr", json!({"text": a["text"]}));
+        }
+        "accepted" | "rejected" | "interrupted" | "model" | "error" => {
+            let mut body = a.clone();
+            if let Value::Object(m) = &mut body {
+                m.remove("event");
+            }
+            if event == "model" {
+                if let Some(m) = a["model"].as_str() {
+                    let _ = sqlx::query("UPDATE agent_runs SET model = ? WHERE id = ?")
+                        .bind(m)
+                        .bind(&h.id)
+                        .execute(&ctx.state.db)
+                        .await;
+                }
+            }
+            h.emit(event, body);
+        }
+        _ => {}
+    }
+    false
+}
+
+fn first_line(s: &str, max: usize) -> String {
+    let line = s
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    if line.chars().count() <= max {
+        line.to_string()
+    } else {
+        format!("{}…", line.chars().take(max).collect::<String>())
+    }
+}
+
+/// Commits /work on the session branch and starts a build of the commit.
+async fn commit_turn(ctx: &Drive, message: &str) {
+    let h = &ctx.handle;
+    let trailers = vec![
+        ("Run".to_string(), h.id.clone()),
+        ("On-behalf-of".to_string(), ctx.requester.clone()),
+    ];
+    let live = ctx.state.sessions.get(&ctx.session.id);
+    let _guard = match &live {
+        Some(l) => Some(l.lock.lock().await),
+        None => None,
+    };
+    let session = db::get_session(&ctx.state.db, &ctx.session.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| ctx.session.clone());
+    match sessions::save_with(&ctx.state, &session, Some(message), trailers).await {
+        Ok((tip, true)) => {
+            h.emit(
+                "commit",
+                json!({"commit": tip.to_string(), "branch": session.branch, "message": message}),
+            );
+            build(ctx, tip).await;
+        }
+        Ok((_, false)) => {}
+        Err(e) => {
+            h.emit(
+                "error",
+                json!({"message": format!("saving the turn failed: {e:#}")}),
+            );
+        }
+    }
+}
+
+async fn build(ctx: &Drive, commit: git2::Oid) {
+    let h = ctx.handle.clone();
+    let c = commit.to_string();
+    match builds::spawn_commit(ctx.state.clone(), ctx.doc.clone(), commit).await {
+        Ok(mut rx) => {
+            let task = tokio::spawn(async move {
+                let mut build_id = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        Event::Started { build_id: b, .. } => {
+                            h.emit(
+                                "build",
+                                json!({"status": "started", "build_id": b, "commit": c}),
+                            );
+                            build_id = Some(b);
+                        }
+                        Event::Done {
+                            exit_code,
+                            timed_out,
+                            elapsed_ms,
+                        } => {
+                            let status = if timed_out {
+                                "timeout"
+                            } else if exit_code == Some(0) {
+                                "ok"
+                            } else {
+                                "failed"
+                            };
+                            h.emit(
+                                "build",
+                                json!({"status": status, "build_id": build_id, "commit": c,
+                                       "exit_code": exit_code, "elapsed_ms": elapsed_ms}),
+                            );
+                        }
+                        Event::Error { message } => {
+                            h.emit(
+                                "build",
+                                json!({"status": "error", "build_id": build_id, "commit": c, "message": message}),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            let mut builds = ctx.builds.lock().unwrap();
+            builds.retain(|b| !b.is_finished());
+            builds.push(task);
+        }
+        Err(e) => {
+            h.emit(
+                "build",
+                json!({"status": "skipped", "commit": c, "message": e.message()}),
+            );
+        }
+    }
+}
+
+/// Stops agentd by signal when it ignores the stop message.
+async fn terminate(state: &SharedState, container: &str) {
+    let r = texdojo_runner::exec_attached(
+        &state.docker,
+        container,
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "kill -TERM \"$(cat /tmp/texdojo-agentd.pid)\" 2>/dev/null; sleep 3; kill -KILL \"$(cat /tmp/texdojo-agentd.pid)\" 2>/dev/null; true".into(),
+        ],
+        &state.cfg.run_user,
+        "/",
+        false,
+        vec![],
+    )
+    .await;
+    if let Ok(mut e) = r {
+        while e.output.next().await.is_some() {}
+    }
+}
+
+// ---------------------------------------------------------------- API shape
+
+pub async fn to_api(state: &SharedState, r: &RunRow) -> Result<AgentRun> {
+    let doc = db::get_document(&state.db, &r.document_id).await?;
+    let name = |id: String| async move {
+        db::get_identity(&state.db, &id)
+            .await
+            .ok()
+            .flatten()
+            .map(|i| i.name)
+            .unwrap_or(id)
+    };
+    let last_seq = match state.agent_runs.get(&r.id) {
+        Some(h) => h.last_seq(),
+        None => read_events(&transcript_path(state, &r.id), 0)?
+            .last()
+            .and_then(|v| v["seq"].as_u64())
+            .unwrap_or(0),
+    };
+    Ok(AgentRun {
+        id: r.id.clone(),
+        document: r.document_id.clone(),
+        slug: doc.map(|d| d.slug).unwrap_or_default(),
+        session: r.session_id.clone(),
+        requested_by: name(r.requested_by.clone()).await,
+        agent: name(r.identity_id.clone()).await,
+        model: r.model.clone(),
+        status: RunStatus::parse(&r.status),
+        prompt: r.prompt.clone(),
+        turns: r.turns as u32,
+        limits: serde_json::from_str(&r.limits).unwrap_or_default(),
+        usage: usage_of(&state.db, &r.id).await?,
+        error: r.error.clone(),
+        started_at: r.started_at.clone(),
+        ended_at: r.ended_at.clone(),
+        last_seq,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn usage_report_groups_and_filters() {
+        let (state, _dir) = crate::test_state(|_| {}).await;
+        let rows = [
+            (
+                "r1",
+                "alice",
+                "d1",
+                "claude-opus-5-5",
+                100,
+                1.0,
+                "2026-12-01T00:00:00Z",
+            ),
+            (
+                "r1",
+                "alice",
+                "d1",
+                "claude-opus-5-5",
+                50,
+                0.5,
+                "2026-12-01T00:01:00Z",
+            ),
+            (
+                "r2",
+                "bob",
+                "d1",
+                "claude-haiku-5-5",
+                10,
+                0.01,
+                "2026-12-02T00:00:00Z",
+            ),
+            (
+                "r0",
+                "alice",
+                "d2",
+                "claude-opus-5-5",
+                999,
+                9.0,
+                "2026-11-01T00:00:00Z",
+            ),
+        ];
+        for (run, who, doc, model, input, cost, at) in rows {
+            sqlx::query(
+                "INSERT INTO agent_usage (run_id, requester_id, document_id, model, credential_kind,
+                   status, input_tokens, cost_usd, at) VALUES (?, ?, ?, ?, 'oauth', 200, ?, ?, ?)",
+            )
+            .bind(run)
+            .bind(who)
+            .bind(doc)
+            .bind(model)
+            .bind(input)
+            .bind(cost)
+            .bind(at)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+        let r = usage_report(&state.db, "2026-11-15T00:00:00Z", None)
+            .await
+            .unwrap();
+        assert_eq!((r.runs, r.total.calls, r.total.input_tokens), (2, 3, 160));
+        assert_eq!(r.by_requester[0].id, "alice");
+        assert_eq!(r.by_requester[0].usage.input_tokens, 150);
+        assert_eq!(r.by_document.len(), 1);
+        assert_eq!(r.by_model.len(), 2);
+        let r = usage_report(&state.db, "2026-11-15T00:00:00Z", Some("bob"))
+            .await
+            .unwrap();
+        assert_eq!((r.runs, r.total.input_tokens), (1, 10));
+        assert_eq!(r.by_requester.len(), 1);
+    }
+
+    #[test]
+    fn events_are_numbered_and_flat() {
+        let v = event_value(
+            3,
+            "commit",
+            json!({"commit": "abc", "seq": 99, "type": "x"}),
+        );
+        assert_eq!(v["seq"], 3);
+        assert_eq!(v["type"], "commit");
+        assert_eq!(v["commit"], "abc");
+        assert!(v["at"].is_string());
+    }
+
+    #[test]
+    fn transcripts_replay_after_a_seq() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("r.ndjson");
+        let mut f = std::fs::File::create(&p).unwrap();
+        for i in 1..=5 {
+            writeln!(f, "{}", event_value(i, "sdk", json!({}))).unwrap();
+        }
+        writeln!(f, "not json").unwrap();
+        let evs = read_events(&p, 3).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0]["seq"], 4);
+        assert!(read_events(&t.path().join("missing"), 0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn names_and_lines() {
+        assert!(valid_model("claude-opus-5-5"));
+        assert!(valid_model("claude-opus-5-5[1m]"));
+        assert!(!valid_model("x; rm -rf"));
+        assert_eq!(
+            first_line("\n  Fix the intro\nand more", 60),
+            "Fix the intro"
+        );
+        assert_eq!(first_line("abcdef", 3), "abc…");
+        assert_eq!(truncate("héllo", 2), "h…");
+    }
+}

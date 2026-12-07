@@ -1,0 +1,10 @@
+[Unit]
+Description=Update TeX dojo from the deploy branch
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# The texdojo checkout (owned by your user; git runs as that user).
+Environment=TEXDOJO_REPO_DIR=/home/lenny/texdojo
+ExecStart=/home/lenny/texdojo/deploy/autodeploy.sh

@@ -126,6 +126,21 @@ docker compose up -d
 
 **Git mirror (optional, off by default).** Set `TEXDOJO_MIRROR_URL` to a URL template such as `git@github.com:you/{slug}.git` (`{id}` also works) and `TEXDOJO_MIRROR_KEY` to a deploy key file under `TEXDOJO_HOME` that may push there. After every commit the server pushes `main` and tags; failures are retried every 5 minutes and shown in `texdojo backup status`. The remote repositories must already exist.
 
+## 7. Automatic updates (optional)
+
+CI moves a `deploy` branch to each commit on `main` that passes its checks. A systemd timer on the server checks that branch every 2 minutes and, when it moved, fast-forwards the checkout and runs `docker compose up -d --build`. If the rebuild fails, it rolls the checkout back and restarts the previous version. Nothing reaches into the server: no SSH keys or secrets in GitHub.
+
+```sh
+cd ~/texdojo
+# Edit TEXDOJO_REPO_DIR and ExecStart in the .service file if the checkout isn't /home/lenny/texdojo.
+sudo cp deploy/texdojo-autodeploy.service deploy/texdojo-autodeploy.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now texdojo-autodeploy.timer
+journalctl -u texdojo-autodeploy -f        # watch updates
+```
+
+The checkout's owner must be able to `git fetch` without a prompt (an HTTPS credential helper or an SSH key without a passphrase; a read-only deploy key is enough). The updater refuses to touch a checkout with local commits or edits to tracked files; `.env` is untracked, so it's safe. Whatever lands on `main` and passes CI runs on the server, so keep `main` protected.
+
 ## Upgrading from the environment-based version
 
 On first start, the new server turns each old environment into a document with the same id, keeping its files as the first commit, and moves the old folders to `data/envs-migrated/`. Folders linked with the old CLI keep working: the new CLI reads their `.texdojo/env.json`. Delete `data/envs-migrated/` once you're happy.

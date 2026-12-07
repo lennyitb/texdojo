@@ -29,7 +29,7 @@ use crate::auth::{self, Caller};
 use crate::db::{self, DocRow};
 use crate::docs::{self, with_repo};
 use crate::manifest::{self, Manifest};
-use crate::{agent, backup, builds, gitrepo, image, layers, sessions, SharedState};
+use crate::{agent, backup, builds, gitrepo, image, layers, sessions, volumes, SharedState};
 
 pub struct AppError(StatusCode, String);
 
@@ -127,6 +127,17 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/documents/{id}/agent/runs", post(agent::routes::start_run))
         .route("/agent/runs", get(agent::routes::list_runs))
+        .route("/documents/{id}/volumes", get(volumes::list))
+        .route(
+            "/documents/{id}/volumes/heartbeat",
+            post(volumes::heartbeat),
+        )
+        .route(
+            "/documents/{id}/volumes/{name}",
+            axum::routing::put(volumes::put)
+                .patch(volumes::patch_files)
+                .delete(volumes::eject),
+        )
         .route("/agent/usage", get(agent::routes::usage))
         .route("/agent/runs/{rid}", get(agent::routes::get_run))
         .route("/agent/runs/{rid}/events", get(agent::routes::run_events))
@@ -140,6 +151,12 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/agent/runs/{rid}/stop", post(agent::routes::run_stop))
         .route("/agent/runs/{rid}/model", post(agent::routes::run_model))
+        .route("/agent/runs/{rid}/accept", post(agent::routes::run_accept))
+        .route("/agent/runs/{rid}/turns", get(agent::routes::run_turns))
+        .route(
+            "/agent/runs/{rid}/turns/{turn}/revert",
+            post(agent::routes::turn_revert),
+        )
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_bytes))
         .layer(middleware::from_fn_with_state(
             state.clone(),

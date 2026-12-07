@@ -18,7 +18,9 @@ use axum::http::StatusCode;
 use bollard::container::LogOutput;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
-use texdojo_api::{AgentRun, CredentialKind, Event, RunLimits, RunStatus, RunUsage, StartRun};
+use texdojo_api::{
+    AcceptMode, AgentRun, CredentialKind, Event, RunLimits, RunStatus, RunUsage, StartRun,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
@@ -27,7 +29,7 @@ use super::{credentials, toolchain, Budget, Grant, AGENT_HOME, TOOLCHAIN_DIR};
 use crate::api::{ApiResult, AppError};
 use crate::auth::Caller;
 use crate::db::{self, DocRow, IdentityRow, SessionRow};
-use crate::{builds, sessions, SharedState};
+use crate::{builds, docs, sessions, SharedState};
 
 /// How long a run may keep going after it was asked to stop.
 const STOP_GRACE: Duration = Duration::from_secs(30);
@@ -57,6 +59,10 @@ pub struct RunRow {
     pub error: Option<String>,
     pub started_at: String,
     pub ended_at: Option<String>,
+    #[sqlx(default)]
+    pub effort: Option<String>,
+    #[sqlx(default)]
+    pub accept: String,
 }
 
 pub async fn get_row(pool: &sqlx::SqlitePool, id: &str) -> Result<Option<RunRow>> {
@@ -298,6 +304,8 @@ pub struct RunHandle {
     limit_hit: Mutex<Option<String>>,
     agent_failed: Mutex<Option<String>>,
     in_turn: AtomicBool,
+    /// Accept edits: each turn merges into main when it ends.
+    pub auto_accept: AtomicBool,
     finishing: AtomicBool,
     last_message: Mutex<String>,
     pub grant: Arc<Grant>,
@@ -351,8 +359,13 @@ impl RunHandle {
         self.send(json!({"type": "interrupt"}));
     }
 
-    pub fn set_model(&self, model: &str) {
-        self.send(json!({"type": "model", "model": model}));
+    pub fn set_model(&self, model: Option<&str>, effort: Option<&str>) {
+        self.send(json!({"type": "model", "model": model, "effort": effort}));
+    }
+
+    /// Whether Claude is between turns.
+    pub fn idle(&self) -> bool {
+        !self.in_turn.load(Ordering::SeqCst)
     }
 
     pub fn stop(&self) {
@@ -435,6 +448,9 @@ impl Runs {
     fn count(&self) -> usize {
         self.live.lock().unwrap().len()
     }
+    pub fn has_session(&self, sid: &str) -> bool {
+        self.in_session(sid).is_some()
+    }
     fn in_session(&self, sid: &str) -> Option<String> {
         self.live
             .lock()
@@ -467,6 +483,10 @@ fn check_text(text: &str) -> ApiResult<()> {
         ));
     }
     Ok(())
+}
+
+pub fn valid_effort(e: &str) -> bool {
+    matches!(e, "low" | "medium" | "high" | "xhigh" | "max")
 }
 
 pub fn valid_model(m: &str) -> bool {
@@ -522,8 +542,11 @@ fn system_append(doc: &DocRow) -> String {
     format!(
         "You are working in TeX dojo, on the LaTeX document \"{title}\" (slug `{slug}`). \
 /work is your private copy of it, on its own branch; TeX dojo commits /work after each of \
-your turns and builds the PDF, and the person reviews your changes before they reach the \
-main line, so don't run git commit or `texdojo end`. The main file is `{main}` and the \
+your turns and builds the PDF, and depending on the person's setting your turns either merge \
+into the main line right away (they can undo any turn) or wait for their review, so don't \
+run git commit or `texdojo end`. Between your turns /work can change to take in edits the \
+person made on the main line. Folders the person attached from their computer are under \
+/volumes, read-only (ls it; it may be empty); the document can use them by absolute path. The main file is `{main}` and the \
 engine is {engine}; to check your work, run `latexmk -{engine_flag} -interaction=nonstopmode \
 -outdir=/tmp/build {main}` and read the log. There is no network besides the Claude API. \
 To add TeX, Python or apt packages, edit texdojo.toml and run `texdojo deps apply`. \
@@ -579,6 +602,17 @@ pub async fn start(
     if !valid_model(&model) {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "invalid model name"));
     }
+    let effort = req
+        .effort
+        .clone()
+        .or_else(|| state.cfg.agent.default_effort.clone());
+    if effort.as_deref().is_some_and(|e| !valid_effort(e)) {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "effort is one of low, medium, high, xhigh, max",
+        ));
+    }
+    let accept = req.accept.unwrap_or_default();
     if state.agent_runs.count() >= state.cfg.agent.max_runs.max(1) + MAX_QUEUED {
         return Err(unavailable(&format!(
             "{} agent runs are going or queued; stop one or wait",
@@ -587,7 +621,8 @@ pub async fn start(
     }
 
     let agent = agent_identity(state, caller).await?;
-    let session = match &req.session {
+    let session = match req.session.as_deref() {
+        Some("new") => sessions::open_with(state, &agent, doc, true, true).await?,
         Some(sid) => {
             let s = db::get_session(&state.db, sid)
                 .await?
@@ -602,12 +637,11 @@ pub async fn start(
                     "that session is not an open agent session of yours on this document",
                 ));
             }
-            if state.sessions.get(&s.id).is_none() {
-                return Err(unavailable("that session's container is not running"));
-            }
-            s
+            // a parked chat gets its container back
+            sessions::unpark(state, &s).await?;
+            db::get_session(&state.db, &s.id).await?.unwrap_or(s)
         }
-        None => sessions::open_with(state, &agent, doc, true).await?,
+        None => sessions::open_with(state, &agent, doc, true, false).await?,
     };
     if !session.agent {
         return Err(AppError::new(
@@ -620,6 +654,10 @@ pub async fn start(
             StatusCode::CONFLICT,
             format!("run {other} is still going in this session; send it a message instead"),
         ));
+    }
+    if accept == AcceptMode::Auto {
+        // Accept edits: Claude starts from the latest main when the chat holds nothing unmerged.
+        sessions::follow_main(state, &session.id).await?;
     }
     let live_session = state
         .sessions
@@ -665,10 +703,13 @@ pub async fn start(
         error: None,
         started_at: db::now(),
         ended_at: None,
+        effort: effort.clone(),
+        accept: accept.as_str().into(),
     };
     sqlx::query(
         "INSERT INTO agent_runs (id, document_id, session_id, requested_by, identity_id, model, status,
-           prompt, turns, limits, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+           prompt, turns, limits, started_at, effort, accept)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     )
     .bind(&row.id)
     .bind(&row.document_id)
@@ -680,6 +721,8 @@ pub async fn start(
     .bind(&row.prompt)
     .bind(&row.limits)
     .bind(&row.started_at)
+    .bind(&row.effort)
+    .bind(&row.accept)
     .execute(&state.db)
     .await?;
 
@@ -696,6 +739,7 @@ pub async fn start(
 
     let config = json!({
         "model": model,
+        "effort": effort,
         "resume": resume,
         "maxTurns": limits.turns,
         "maxBudgetUsd": (cred.kind == CredentialKind::ApiKey).then_some(limits.usd),
@@ -733,6 +777,7 @@ pub async fn start(
         limit_hit: Mutex::new(None),
         agent_failed: Mutex::new(None),
         in_turn: AtomicBool::new(false),
+        auto_accept: AtomicBool::new(accept == AcceptMode::Auto),
         finishing: AtomicBool::new(false),
         last_message: Mutex::new(String::new()),
         grant,
@@ -829,6 +874,185 @@ async fn end_unstarted(ctx: &Drive, status: RunStatus, error: Option<&str>) {
     state.agent_runs.remove(&h.id);
     *h.log.lock().unwrap() = None;
     info!(run = %h.id, status = status.as_str(), "agent run ended before it started");
+}
+
+// ---------------------------------------------------------------- accept edits
+
+/// Switches a run between accept edits and manual. Turning accept edits on
+/// takes what is waiting on the session branch into main (once Claude is idle).
+pub async fn set_accept(state: &SharedState, r: &RunRow, mode: AcceptMode) -> ApiResult<()> {
+    sqlx::query("UPDATE agent_runs SET accept = ? WHERE id = ?")
+        .bind(mode.as_str())
+        .bind(&r.id)
+        .execute(&state.db)
+        .await?;
+    let live = state.agent_runs.get(&r.id);
+    if let Some(h) = &live {
+        h.auto_accept
+            .store(mode == AcceptMode::Auto, Ordering::SeqCst);
+        h.emit("accept", json!({"mode": mode.as_str()}));
+    }
+    if mode == AcceptMode::Auto {
+        let requester = db::get_identity(&state.db, &r.requested_by)
+            .await?
+            .map(|i| i.name)
+            .unwrap_or_default();
+        match &live {
+            Some(h) => {
+                let idle = h.idle();
+                accept_turns(state, h, &r.session_id, &requester, idle).await
+            }
+            None => {
+                // The run has ended: merge on its own, reported in the result.
+                let trailers = vec![
+                    ("Run".to_string(), r.id.clone()),
+                    ("On-behalf-of".to_string(), requester),
+                ];
+                match sessions::merge_turn(state, &r.session_id, true, trailers).await? {
+                    sessions::TurnMerge::Merged { main, .. } => {
+                        sqlx::query(
+                            "UPDATE agent_turns SET status = 'merged', main_commit = ?
+                             WHERE session_id = ? AND status IN ('branch', 'conflict')",
+                        )
+                        .bind(main.to_string())
+                        .bind(&r.session_id)
+                        .execute(&state.db)
+                        .await?;
+                    }
+                    sessions::TurnMerge::Conflict(paths) => {
+                        return Err(AppError::new(
+                            StatusCode::CONFLICT,
+                            format!(
+                                "the chat's changes conflict with main in: {}; review the session",
+                                paths.join(", ")
+                            ),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub async fn list_turns(state: &SharedState, rid: &str) -> Result<Vec<texdojo_api::RunTurn>> {
+    let rows: Vec<(i64, String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT turn, commit_sha, status, main_commit, at FROM agent_turns WHERE run_id = ? ORDER BY turn",
+    )
+    .bind(rid)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| texdojo_api::RunTurn {
+            turn: r.0 as u32,
+            commit: r.1,
+            status: r.2,
+            main_commit: r.3,
+            at: r.4,
+        })
+        .collect())
+}
+
+/// Undo turn: reverts one merged turn on the main line, as a new commit.
+pub async fn revert_turn(
+    state: &SharedState,
+    caller: &Caller,
+    r: &RunRow,
+    turn: u32,
+) -> ApiResult<texdojo_api::RunTurn> {
+    caller.require_owner()?;
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT commit_sha, status FROM agent_turns WHERE run_id = ? AND turn = ?")
+            .bind(&r.id)
+            .bind(turn as i64)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some((commit, status)) = row else {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "no such turn"));
+    };
+    if status != "merged" {
+        return Err(AppError::new(
+            StatusCode::CONFLICT,
+            format!("only a turn that is on main can be undone (this one is {status})"),
+        ));
+    }
+    let c = git2::Oid::from_str(&commit)
+        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let lock = state.doc_lock(&r.document_id);
+    let reverted = {
+        let _g = lock.lock().await;
+        let author = caller.author(state, None);
+        let title: String = sqlx::query_scalar("SELECT prompt FROM agent_runs WHERE id = ?")
+            .bind(&r.id)
+            .fetch_one(&state.db)
+            .await?;
+        let msg = format!(
+            "Undo Claude's turn {turn}: {}\n\nReverts {commit}.",
+            first_line(&title, 60)
+        );
+        docs::with_repo(
+            state,
+            &r.document_id,
+            move |repo| -> Result<std::result::Result<git2::Oid, Vec<String>>> {
+                let head = crate::gitrepo::head(repo)?.context("no main line")?;
+                match crate::gitrepo::revert_tree(repo, c, head)? {
+                    Ok(tree) => Ok(Ok(crate::gitrepo::commit(
+                        repo,
+                        crate::gitrepo::MAIN,
+                        Some(head),
+                        &[head],
+                        tree,
+                        &author,
+                        &msg,
+                    )?)),
+                    Err(paths) => Ok(Err(paths)),
+                }
+            },
+        )
+        .await?
+    };
+    let main = match reverted {
+        Ok(m) => m,
+        Err(paths) => {
+            return Err(AppError::new(
+                StatusCode::CONFLICT,
+                format!(
+                "later changes touch the same lines, so the turn can't be undone on its own: {}",
+                paths.join(", ")
+            ),
+            ))
+        }
+    };
+    docs::after_commit(state, &r.document_id, main, &caller.name).await?;
+    sqlx::query(
+        "UPDATE agent_turns SET status = 'reverted', main_commit = ? WHERE run_id = ? AND turn = ?",
+    )
+    .bind(main.to_string())
+    .bind(&r.id)
+    .bind(turn as i64)
+    .execute(&state.db)
+    .await?;
+    // Claude's working copy follows, unless it is mid-turn (the next merge keeps the undo).
+    let busy = state
+        .agent_runs
+        .in_session(&r.session_id)
+        .and_then(|id| state.agent_runs.get(&id))
+        .is_some_and(|h| !h.idle());
+    if !busy {
+        if let Err(e) = sessions::follow_main(state, &r.session_id).await {
+            warn!(run = %r.id, "moving the session to main after an undo: {e:#}");
+        }
+    }
+    if let Some(h) = state.agent_runs.get(&r.id) {
+        h.emit("revert", json!({"turn": turn, "main": main.to_string()}));
+    }
+    list_turns(state, &r.id)
+        .await?
+        .into_iter()
+        .find(|t| t.turn == turn)
+        .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such turn"))
 }
 
 // ---------------------------------------------------------------- driving
@@ -937,7 +1161,7 @@ async fn drive(
     h.finishing.store(true, Ordering::SeqCst);
     writer.abort();
     // Whatever Claude left after its last turn (say, when stopped mid-turn).
-    commit_turn(&ctx, "Claude: work when the run ended").await;
+    commit_turn(&ctx, "Claude: work when the run ended", true).await;
     state.agent_grants.revoke_run(&h.id);
     // Report the last turn's build before the run is done.
     let pending: Vec<_> = std::mem::take(&mut *ctx.builds.lock().unwrap());
@@ -1023,7 +1247,7 @@ async fn on_agentd(ctx: &Drive, a: &Value) -> bool {
                 json!({"subtype": a["subtype"], "interrupted": a["interrupted"], "idle": a["idle"]}),
             );
             let last = h.last_message.lock().unwrap().clone();
-            commit_turn(ctx, &format!("Claude: {}", first_line(&last, 60))).await;
+            commit_turn(ctx, &format!("Claude: {}", first_line(&last, 60)), h.idle()).await;
             let spent = *h.grant.spent.lock().unwrap();
             h.emit(
                 "usage",
@@ -1064,6 +1288,13 @@ async fn on_agentd(ctx: &Drive, a: &Value) -> bool {
                         .execute(&ctx.state.db)
                         .await;
                 }
+                if let Some(e) = a["effort"].as_str() {
+                    let _ = sqlx::query("UPDATE agent_runs SET effort = ? WHERE id = ?")
+                        .bind(e)
+                        .bind(&h.id)
+                        .execute(&ctx.state.db)
+                        .await;
+                }
             }
             h.emit(event, body);
         }
@@ -1086,7 +1317,93 @@ fn first_line(s: &str, max: usize) -> String {
 }
 
 /// Commits /work on the session branch and starts a build of the commit.
-async fn commit_turn(ctx: &Drive, message: &str) {
+async fn commit_turn(ctx: &Drive, message: &str, idle: bool) {
+    let committed = save_turn(ctx, message).await;
+    let h = &ctx.handle;
+    if let Some(tip) = committed {
+        let turn: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM agent_turns WHERE run_id = ?")
+            .bind(&h.id)
+            .fetch_one(&ctx.state.db)
+            .await
+            .unwrap_or(0)
+            + 1;
+        let _ = sqlx::query(
+            "INSERT OR REPLACE INTO agent_turns (run_id, turn, session_id, document_id, commit_sha, status, at)
+             VALUES (?, ?, ?, ?, ?, 'branch', ?)",
+        )
+        .bind(&h.id)
+        .bind(turn)
+        .bind(&ctx.session.id)
+        .bind(&ctx.doc.id)
+        .bind(tip.to_string())
+        .bind(db::now())
+        .execute(&ctx.state.db)
+        .await;
+    }
+    if h.auto_accept.load(Ordering::SeqCst) {
+        accept_turns(&ctx.state, h, &ctx.session.id, &ctx.requester, idle).await;
+    }
+}
+
+/// Accept edits: takes the session's turns into main and reports it.
+pub(crate) async fn accept_turns(
+    state: &SharedState,
+    h: &RunHandle,
+    sid: &str,
+    requester: &str,
+    idle: bool,
+) {
+    let trailers = vec![
+        ("Run".to_string(), h.id.clone()),
+        ("On-behalf-of".to_string(), requester.to_string()),
+    ];
+    let r = sessions::merge_turn(state, sid, idle, trailers).await;
+    let pending =
+        "SELECT turn FROM agent_turns WHERE run_id = ? AND status IN ('branch', 'conflict')";
+    match r {
+        Ok(sessions::TurnMerge::Nothing) => {}
+        Ok(sessions::TurnMerge::Merged { main, fast_forward }) => {
+            let turns: Vec<i64> = sqlx::query_scalar(pending)
+                .bind(&h.id)
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+            let _ = sqlx::query(
+                "UPDATE agent_turns SET status = 'merged', main_commit = ?
+                 WHERE session_id = ? AND status IN ('branch', 'conflict')",
+            )
+            .bind(main.to_string())
+            .bind(sid)
+            .execute(&state.db)
+            .await;
+            h.emit(
+                "merge",
+                json!({"status": "merged", "main": main.to_string(), "fast_forward": fast_forward, "turns": turns}),
+            );
+        }
+        Ok(sessions::TurnMerge::Deferred) => {
+            h.emit("merge", json!({"status": "deferred"}));
+        }
+        Ok(sessions::TurnMerge::Conflict(paths)) => {
+            let _ = sqlx::query(
+                "UPDATE agent_turns SET status = 'conflict' WHERE session_id = ? AND status = 'branch'",
+            )
+            .bind(sid)
+            .execute(&state.db)
+            .await;
+            h.emit("merge", json!({"status": "conflict", "paths": paths}));
+        }
+        Err(e) => {
+            h.emit(
+                "merge",
+                json!({"status": "error", "message": format!("{e:#}")}),
+            );
+        }
+    }
+}
+
+/// Commits the session's working copy as one turn; the new commit, if any.
+async fn save_turn(ctx: &Drive, message: &str) -> Option<git2::Oid> {
     let h = &ctx.handle;
     let trailers = vec![
         ("Run".to_string(), h.id.clone()),
@@ -1109,13 +1426,15 @@ async fn commit_turn(ctx: &Drive, message: &str) {
                 json!({"commit": tip.to_string(), "branch": session.branch, "message": message}),
             );
             build(ctx, tip).await;
+            Some(tip)
         }
-        Ok((_, false)) => {}
+        Ok((_, false)) => None,
         Err(e) => {
             h.emit(
                 "error",
                 json!({"message": format!("saving the turn failed: {e:#}")}),
             );
+            None
         }
     }
 }
@@ -1225,6 +1544,8 @@ pub async fn to_api(state: &SharedState, r: &RunRow) -> Result<AgentRun> {
         requested_by: name(r.requested_by.clone()).await,
         agent: name(r.identity_id.clone()).await,
         model: r.model.clone(),
+        effort: r.effort.clone(),
+        accept: AcceptMode::parse(&r.accept),
         status: RunStatus::parse(&r.status),
         prompt: r.prompt.clone(),
         turns: r.turns as u32,

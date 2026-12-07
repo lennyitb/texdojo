@@ -255,6 +255,84 @@ pub fn for_each_file(
     Ok(())
 }
 
+/// Brings a working folder that holds the files of `from` up to `to`, in place:
+/// files `to` dropped are removed, changed and new ones written. Other files in
+/// the folder (build output, untracked files) are left alone, and the folder
+/// itself is kept, so a container that mounts it sees the change.
+pub fn sync_dir(
+    repo: &Repository,
+    from: Oid,
+    to: Oid,
+    dir: &Path,
+    owner: crate::workspace::Owner,
+) -> Result<usize> {
+    let old = list_files(repo, Some(from))?;
+    let new = list_files(repo, Some(to))?;
+    let mut n = 0;
+    for path in old.keys().filter(|p| !new.contains_key(*p)) {
+        let Some(rel) = texdojo_api::safe_rel_path(path) else {
+            continue;
+        };
+        match std::fs::remove_file(dir.join(&rel)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => n += 1,
+        }
+    }
+    for_each_file(repo, to, |path, data, exec| {
+        if old.get(path) == new.get(path) {
+            return Ok(());
+        }
+        let Some(rel) = texdojo_api::safe_rel_path(path) else {
+            return Ok(());
+        };
+        let dest = dir.join(&rel);
+        if let Some(parent) = dest.parent() {
+            let mut cur = dir.to_path_buf();
+            for c in parent.strip_prefix(dir)?.components() {
+                cur.push(c);
+                if !cur.exists() {
+                    crate::workspace::create_dir(&cur, owner)?;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&dest);
+        std::fs::write(&dest, data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if exec { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))?;
+        }
+        owner.apply(&dest);
+        n += 1;
+        Ok(())
+    })?;
+    Ok(n)
+}
+
+/// The tree of `onto` with `commit`'s change undone: `Ok(Ok(tree))`, or the
+/// conflicted paths when later changes touch the same lines.
+pub fn revert_tree(
+    repo: &Repository,
+    commit: Oid,
+    onto: Oid,
+) -> Result<std::result::Result<Oid, Vec<String>>> {
+    let c = repo.find_commit(commit)?;
+    let o = repo.find_commit(onto)?;
+    let mut index = repo.revert_commit(&c, &o, 0, None)?;
+    if index.has_conflicts() {
+        let mut paths = Vec::new();
+        for c in index.conflicts()? {
+            let c = c?;
+            if let Some(e) = c.our.or(c.their).or(c.ancestor) {
+                paths.push(String::from_utf8_lossy(&e.path).into_owned());
+            }
+        }
+        return Ok(Err(paths));
+    }
+    Ok(Ok(index.write_tree_to(repo)?))
+}
+
 /// Replaces `dir` with the files of `commit`. `dir` must be a folder only the server writes.
 pub fn export(
     repo: &Repository,
@@ -575,5 +653,47 @@ mod tests {
         let ours2 = commit(&repo, MAIN, Some(ours), &[ours], t, &me(), "conflict").unwrap();
         let conflicts = merge_trees(&repo, ours2, theirs).unwrap().unwrap_err();
         assert_eq!(conflicts, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn sync_in_place_and_revert() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init(&dir.path().join("r.git")).unwrap();
+        let t = apply_changes(
+            &repo,
+            None,
+            &[file("a", "1\n2\n3\n"), file("gone", "x\n")],
+            &[],
+        )
+        .unwrap();
+        let c1 = commit(&repo, MAIN, None, &[], t, &me(), "one").unwrap();
+        let work = dir.path().join("work");
+        export(&repo, c1, &work, crate::workspace::Owner(None)).unwrap();
+        std::fs::write(work.join("main.aux"), "aux").unwrap();
+        let t = apply_changes(
+            &repo,
+            Some(c1),
+            &[file("a", "1\n2\n3\nturn\n"), file("d/new", "n\n")],
+            &["gone".into()],
+        )
+        .unwrap();
+        let c2 = commit(&repo, MAIN, Some(c1), &[c1], t, &me(), "turn").unwrap();
+        let n = sync_dir(&repo, c1, c2, &work, crate::workspace::Owner(None)).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(std::fs::read(work.join("a")).unwrap(), b"1\n2\n3\nturn\n");
+        assert_eq!(std::fs::read(work.join("d/new")).unwrap(), b"n\n");
+        assert!(!work.join("gone").exists());
+        assert!(work.join("main.aux").exists(), "untracked files stay");
+
+        // A later, unrelated change on top; reverting the turn keeps it.
+        let t = apply_changes(&repo, Some(c2), &[file("b", "later\n")], &[]).unwrap();
+        let c3 = commit(&repo, MAIN, Some(c2), &[c2], t, &me(), "later").unwrap();
+        let tree = revert_tree(&repo, c2, c3).unwrap().unwrap();
+        let c4 = commit(&repo, MAIN, Some(c3), &[c3], tree, &me(), "revert").unwrap();
+        let files = list_files(&repo, Some(c4)).unwrap();
+        assert!(
+            files.contains_key("b") && files.contains_key("gone") && !files.contains_key("d/new")
+        );
+        assert_eq!(read_file(&repo, c4, "a").unwrap().unwrap(), b"1\n2\n3\n");
     }
 }

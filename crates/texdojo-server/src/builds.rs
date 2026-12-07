@@ -176,6 +176,7 @@ async fn run_build(
         vec![
             Mount::ro(state.cfg.host_doc_dir(&doc.id, "snap"), WORKDIR),
             Mount::rw(state.cfg.host_doc_dir(&doc.id, "build"), BUILDDIR),
+            crate::volumes::mount(state, &doc.id)?,
         ],
         cmd,
     );
@@ -227,6 +228,26 @@ async fn run_build(
         .ok()
         .flatten()
         .map(|log| count_warnings(&String::from_utf8_lossy(&log)));
+    if status == BuildStatus::Failed {
+        if let Ok(Some(log)) = crate::workspace::read_file(&build_dir, &format!("{stem}.log")) {
+            let gone =
+                crate::volumes::missing_in_log(state, &doc.id, &String::from_utf8_lossy(&log));
+            if !gone.is_empty() {
+                send_log(
+                    tx,
+                    Stream::Stderr,
+                    format!(
+                        "texdojo: this document reads {}, which is not attached (ejected?); \
+                         attach the folder again in the editor and rebuild\n",
+                        gone.iter()
+                            .map(|n| format!("{}/{n}", crate::volumes::TARGET))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
+        }
+    }
     let mut pdf_path = None;
     if status == BuildStatus::Ok {
         if let Ok(Some(pdf)) = crate::workspace::read_file(&build_dir, &format!("{stem}.pdf")) {
@@ -333,6 +354,7 @@ pub async fn exec(state: SharedState, doc: DocRow, cmd: Vec<String>) -> ApiResul
                 vec![
                     Mount::ro(state.cfg.host_doc_dir(&doc.id, "snap"), WORKDIR),
                     Mount::rw(state.cfg.host_doc_dir(&doc.id, "build"), BUILDDIR),
+                    crate::volumes::mount(&state, &doc.id)?,
                 ],
                 cmd,
             );

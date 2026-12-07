@@ -90,6 +90,8 @@ The server can run Claude itself, inside a session, with the Claude Agent SDK. Y
 ```sh
 texdojo agent login                         # paste a token from `claude setup-token` (or --api-key)
 texdojo chat --doc lab-report "Tighten the abstract and fix the overfull boxes"
+texdojo chat --session new --effort high "Redo figure 3 as a two-panel plot"   # a fresh chat
+texdojo chat --manual "Try a shorter conclusion"   # keep turns on the branch for review
 texdojo chat attach <run>                   # follow a run again, from the start
 texdojo chat say <run> "Keep the second paragraph"
 texdojo chat interrupt <run>                # end the current turn, keep the run
@@ -100,8 +102,12 @@ texdojo agent usage --since 7d              # tokens and estimated cost by perso
 
 How it works:
 
-- **The run's session.** A run opens (or reuses) a session for the agent identity `claude` on the document, marked as an agent session. Its commits are authored by `claude`, with `Run:` and `On-behalf-of:` trailers beside `Agent:` and `Session:`. A later run in the same session resumes the conversation, even after a deploy.
-- **Review.** Claude's sessions always wait for your review when they end (`texdojo review`), even if main hasn't moved.
+- **The run's session.** A run opens (or reuses) a session for the agent identity `claude` on the document, marked as an agent session. `--session new` starts a fresh one, so a document can have many chats, each on its own branch. Its commits are authored by `claude`, with `Run:` and `On-behalf-of:` trailers beside `Agent:` and `Session:`. A later run in the same session resumes the conversation, even after a deploy.
+- **Accept edits (default).** Each turn's commit merges into main as soon as the turn ends; pull to get it. If a turn conflicts with main it waits on the branch for review. Before each turn the chat catches up with main, so Claude sees your latest edits. A merged turn can be undone on its own as a new commit (`POST /agent/runs/<run>/turns/<n>/revert`).
+- **Manual mode.** With `--manual` (or `"accept": "manual"`) turns stay on the session branch. Switching a run to accept edits merges what is waiting. Claude's sessions always end in review if anything is left unmerged (`texdojo review`).
+- **Chats park when idle.** Only `TEXDOJO_MAX_SESSIONS` (4) session containers run at once. When a new chat needs room, or a chat sits idle for `TEXDOJO_SESSION_IDLE_MINS`, the least recently used idle chat is parked: its container stops, but its branch, files and conversation stay, and its next run starts it again. Chats are parked after a server restart too.
+- **Effort.** `--effort low|medium|high|xhigh|max` (default `TEXDOJO_AGENT_EFFORT`, else the model's own). Model and effort can change mid-run.
+- **Volumes.** The editor can attach a local folder read-only; it shows up at `/volumes/<name>` in every session and build container of the document, is never committed, and is ejected after 3 minutes without a heartbeat (`TEXDOJO_VOLUME_MB` caps its size).
 - **The credential stays on the server.** Agent containers join only the internal `texdojo-agents` network, where the server's model gateway is the one thing to reach. The container holds a placeholder token that works only for that run; the gateway swaps in the real credential on the way to the Claude API. `WebFetch` is off; `WebSearch` runs on Anthropic's side (`TEXDOJO_AGENT_WEB_SEARCH=0` turns it off). Packages still come only from `texdojo.toml`.
 - **Limits.** Per run: 100 turns, 60 minutes, 2M tokens (uncached input, cache writes and output), and $10 for API keys (`TEXDOJO_AGENT_MAX_*`). A run can ask for less, not more. A run that hits one stops cleanly and its work is committed. At most `TEXDOJO_AGENT_MAX_RUNS` (2) runs go at once; more wait in line.
 - **Transcripts.** Every event of a run is kept in `agent/runs/<run>.ndjson` in the data folder, so clients can replay it. Transcripts of runs that ended more than `TEXDOJO_AGENT_TRANSCRIPT_DAYS` (90) days ago are removed; the runs and their usage stay. Runs that were going when the server stopped are marked `interrupted`; start a new run to carry on.

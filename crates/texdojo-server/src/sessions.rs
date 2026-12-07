@@ -86,6 +86,15 @@ impl Registry {
     fn remove(&self, id: &str) -> Option<Arc<Live>> {
         self.live.lock().unwrap().remove(id)
     }
+    /// Sessions with a running container.
+    fn running(&self) -> Vec<(String, Arc<Live>)> {
+        self.live
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
 }
 
 /// Counts an open SSH connection until dropped; sessions with connections never idle out.
@@ -195,17 +204,13 @@ pub async fn open_with(
                 live.touch();
                 return Ok(s);
             }
+            if s.agent && agent {
+                unpark(state, &s).await?;
+                return Ok(db::get_session(&state.db, &s.id).await?.unwrap_or(s));
+            }
         }
     }
-    if db::count_active_sessions(&state.db).await? as usize >= state.cfg.max_sessions {
-        return Err(AppError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "the server already runs {} sessions (TEXDOJO_MAX_SESSIONS); end one first",
-                state.cfg.max_sessions
-            ),
-        ));
-    }
+    make_room(state).await?;
     crate::api::require_image(state).await?;
     let sid = db::new_id()[..12].to_string();
     let branch = format!("session/{sid}");
@@ -266,6 +271,91 @@ pub async fn open_with(
     }
     info!(session = %sid, doc = %doc.slug, identity = %caller.name, "session started");
     Ok(db::get_session(&state.db, &sid).await?.unwrap_or(row))
+}
+
+/// Keeps running session containers under `TEXDOJO_MAX_SESSIONS` by parking the
+/// least recently used idle chat sessions (no run going, no SSH connection).
+async fn make_room(state: &SharedState) -> ApiResult<()> {
+    loop {
+        let running = state.sessions.running();
+        if running.len() < state.cfg.max_sessions.max(1) {
+            return Ok(());
+        }
+        let mut best: Option<(String, Duration)> = None;
+        for (sid, live) in &running {
+            if live.connections.load(Ordering::SeqCst) > 0 || state.agent_runs.has_session(sid) {
+                continue;
+            }
+            let Some(row) = db::get_session(&state.db, sid).await? else {
+                continue;
+            };
+            if !row.agent {
+                continue;
+            }
+            let idle = live.idle_for();
+            if best.as_ref().is_none_or(|(_, b)| idle > *b) {
+                best = Some((sid.clone(), idle));
+            }
+        }
+        let Some((sid, _)) = best else {
+            return Err(AppError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "the server already runs {} sessions (TEXDOJO_MAX_SESSIONS) and none is idle; end one first",
+                    state.cfg.max_sessions
+                ),
+            ));
+        };
+        park(state, &sid).await?;
+    }
+}
+
+/// Stops an idle chat session's container. Its branch, working copy and conversation stay;
+/// `unpark` starts a container on them again for the chat's next run.
+pub async fn park(state: &SharedState, sid: &str) -> Result<()> {
+    let Some(s) = db::get_session(&state.db, sid).await? else {
+        return Ok(());
+    };
+    let Some(live) = state.sessions.get(sid) else {
+        return Ok(());
+    };
+    let _g = live.lock.lock().await;
+    if s.container_id.is_some() {
+        if let Err(e) = save(state, &s, Some("Autosave")).await {
+            warn!(session = sid, "save before parking failed: {e:#}");
+        }
+        let _ = texdojo_runner::remove_container(
+            &state.docker,
+            s.container_id.as_deref().unwrap_or_default(),
+        )
+        .await;
+    }
+    if let Some(l) = state.sessions.remove(sid) {
+        if let Some(h) = l.listener.lock().unwrap().take() {
+            h.abort();
+        }
+    }
+    sqlx::query("UPDATE sessions SET container_id = NULL WHERE id = ?")
+        .bind(sid)
+        .execute(&state.db)
+        .await?;
+    info!(session = sid, "parked idle chat session");
+    Ok(())
+}
+
+/// Starts a parked session's container again (making room first).
+pub async fn unpark(state: &SharedState, s: &SessionRow) -> ApiResult<()> {
+    if state.sessions.get(&s.id).is_some() {
+        return Ok(());
+    }
+    make_room(state).await?;
+    let image = s
+        .image
+        .clone()
+        .unwrap_or_else(|| state.cfg.tex_image.clone());
+    start(state, s, &image).await?;
+    info!(session = %s.id, "unparked chat session");
+    Ok(())
 }
 
 /// Starts (or restarts) a session's container and control socket.
@@ -372,6 +462,16 @@ pub async fn recover(state: &SharedState) {
                 db::session_end(&state.db, &s.id, SessionStatus::Closed, "working copy lost").await;
             continue;
         }
+        if s.agent {
+            // chats stay parked until their next run starts them
+            let name = format!("texdojo-session-{}", s.id);
+            let _ = texdojo_runner::remove_container(&state.docker, &name).await;
+            let _ = sqlx::query("UPDATE sessions SET container_id = NULL WHERE id = ?")
+                .bind(&s.id)
+                .execute(&state.db)
+                .await;
+            continue;
+        }
         let image = s
             .image
             .clone()
@@ -390,12 +490,16 @@ pub async fn load_active(
     caller: &Caller,
     sid: &str,
 ) -> ApiResult<(SessionRow, Arc<Live>)> {
-    let s = load(state, caller, sid).await?;
+    let mut s = load(state, caller, sid).await?;
     if s.status() != SessionStatus::Active {
         return Err(AppError::new(
             StatusCode::CONFLICT,
             "this session has ended",
         ));
+    }
+    if s.agent && state.sessions.get(sid).is_none() {
+        unpark(state, &s).await?;
+        s = load(state, caller, sid).await?;
     }
     let live = state
         .sessions
@@ -1041,6 +1145,15 @@ pub async fn housekeeping(state: SharedState) {
             if live.connections.load(Ordering::SeqCst) == 0
                 && live.idle_for() >= state.cfg.session_idle
             {
+                if s.agent {
+                    // a chat can go on later: stop its container, keep the session
+                    if !state.agent_runs.has_session(&s.id) {
+                        if let Err(e) = park(&state, &s.id).await {
+                            warn!(session = %s.id, "parking idle chat failed: {e:#}");
+                        }
+                    }
+                    continue;
+                }
                 if let Err(e) = end(&state, &s.id).await {
                     warn!(session = %s.id, "ending idle session failed: {e:#}");
                 }

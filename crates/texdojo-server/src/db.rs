@@ -628,14 +628,6 @@ pub async fn list_sessions(
         .collect())
 }
 
-pub async fn count_active_sessions(db: &SqlitePool) -> Result<i64> {
-    Ok(
-        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE status = 'active'")
-            .fetch_one(db)
-            .await?,
-    )
-}
-
 pub async fn session_container(
     db: &SqlitePool,
     id: &str,

@@ -448,6 +448,9 @@ impl Runs {
     fn count(&self) -> usize {
         self.live.lock().unwrap().len()
     }
+    pub fn has_session(&self, sid: &str) -> bool {
+        self.in_session(sid).is_some()
+    }
     fn in_session(&self, sid: &str) -> Option<String> {
         self.live
             .lock()
@@ -634,10 +637,9 @@ pub async fn start(
                     "that session is not an open agent session of yours on this document",
                 ));
             }
-            if state.sessions.get(&s.id).is_none() {
-                return Err(unavailable("that session's container is not running"));
-            }
-            s
+            // a parked chat gets its container back
+            sessions::unpark(state, &s).await?;
+            db::get_session(&state.db, &s.id).await?.unwrap_or(s)
         }
         None => sessions::open_with(state, &agent, doc, true, false).await?,
     };

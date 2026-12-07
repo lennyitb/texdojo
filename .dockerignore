@@ -3,3 +3,4 @@ target
 .github
 **/.texdojo
 examples/**/*.pdf
+**/node_modules

@@ -83,6 +83,29 @@ pub async fn start(
     Ok(event_stream(rx))
 }
 
+/// Builds `commit` (say, an agent's turn on its session branch) in the
+/// background and returns its events. Fails at once if the document is busy.
+pub async fn spawn_commit(
+    state: SharedState,
+    doc: DocRow,
+    commit: Oid,
+) -> ApiResult<mpsc::UnboundedReceiver<Event>> {
+    let (commit, manifest) = resolve_with_manifest(&state, &doc, Some(commit.to_string())).await?;
+    require_image(&state).await?;
+    let busy = state.try_busy(&doc.id).ok_or_else(AppError::busy)?;
+    let (tx, rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let _busy = busy;
+        if let Err(e) = run_build(&state, &doc, commit, &manifest, &tx).await {
+            warn!(doc = %doc.id, "build failed: {e:#}");
+            let _ = tx.send(Event::Error {
+                message: format!("{e:#}"),
+            });
+        }
+    });
+    Ok(rx)
+}
+
 async fn run_build(
     state: &SharedState,
     doc: &DocRow,

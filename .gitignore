@@ -8,3 +8,4 @@
 .env
 /data
 .texdojo/
+node_modules/

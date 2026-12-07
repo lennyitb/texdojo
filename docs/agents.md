@@ -82,3 +82,28 @@ texdojo approve lab-report          # or --revoke
 ```
 
 Agents can request it in `texdojo.toml` but can't approve it. Turning it off clears the approval, so turning it back on needs a new one. Without approval, builds use TeX Live's restricted list and say so in the log.
+
+## Claude runs
+
+The server can run Claude itself, inside a session, with the Claude Agent SDK. You chat; Claude edits `/work` with Claude Code's shell and file tools and the `texdojo` helper; every turn becomes a commit and a build.
+
+```sh
+texdojo agent login                         # paste a token from `claude setup-token` (or --api-key)
+texdojo chat --doc lab-report "Tighten the abstract and fix the overfull boxes"
+texdojo chat attach <run>                   # follow a run again, from the start
+texdojo chat say <run> "Keep the second paragraph"
+texdojo chat interrupt <run>                # end the current turn, keep the run
+texdojo chat stop <run>                     # end the run
+texdojo chat ls
+texdojo agent usage --since 7d              # tokens and estimated cost by person, document, model
+```
+
+How it works:
+
+- **The run's session.** A run opens (or reuses) a session for the agent identity `claude` on the document, marked as an agent session. Its commits are authored by `claude`, with `Run:` and `On-behalf-of:` trailers beside `Agent:` and `Session:`. A later run in the same session resumes the conversation, even after a deploy.
+- **Review.** Claude's sessions always wait for your review when they end (`texdojo review`), even if main hasn't moved.
+- **The credential stays on the server.** Agent containers join only the internal `texdojo-agents` network, where the server's model gateway is the one thing to reach. The container holds a placeholder token that works only for that run; the gateway swaps in the real credential on the way to the Claude API. `WebFetch` is off; `WebSearch` runs on Anthropic's side (`TEXDOJO_AGENT_WEB_SEARCH=0` turns it off). Packages still come only from `texdojo.toml`.
+- **Limits.** Per run: 100 turns, 60 minutes, 2M tokens (uncached input, cache writes and output), and $10 for API keys (`TEXDOJO_AGENT_MAX_*`). A run can ask for less, not more. A run that hits one stops cleanly and its work is committed. At most `TEXDOJO_AGENT_MAX_RUNS` (2) runs go at once; more wait in line.
+- **Transcripts.** Every event of a run is kept in `agent/runs/<run>.ndjson` in the data folder, so clients can replay it. Transcripts of runs that ended more than `TEXDOJO_AGENT_TRANSCRIPT_DAYS` (90) days ago are removed; the runs and their usage stay. Runs that were going when the server stopped are marked `interrupted`; start a new run to carry on.
+
+The API is in [api.md](api.md#claude-agents).

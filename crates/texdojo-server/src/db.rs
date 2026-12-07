@@ -549,6 +549,9 @@ pub struct SessionRow {
     pub last_active_at: String,
     pub ended_at: Option<String>,
     pub note: Option<String>,
+    /// Opened for Claude agent runs: on the agent network, always reviewed.
+    #[sqlx(default)]
+    pub agent: bool,
 }
 
 impl SessionRow {
@@ -560,7 +563,7 @@ impl SessionRow {
 pub async fn insert_session(db: &SqlitePool, s: &SessionRow) -> Result<()> {
     sqlx::query(
         "INSERT INTO sessions (id, document_id, identity_id, branch, base, last_commit, container_id, image,
-           status, started_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           status, started_at, last_active_at, agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&s.id)
     .bind(&s.document_id)
@@ -573,6 +576,7 @@ pub async fn insert_session(db: &SqlitePool, s: &SessionRow) -> Result<()> {
     .bind(&s.status)
     .bind(&s.started_at)
     .bind(&s.last_active_at)
+    .bind(s.agent)
     .execute(db)
     .await?;
     Ok(())

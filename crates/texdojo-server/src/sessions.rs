@@ -163,6 +163,17 @@ fn install_helper(state: &SharedState) -> Result<()> {
 
 /// The caller's active session on `doc`, or a new one.
 pub async fn open(state: &SharedState, caller: &Caller, doc: &DocRow) -> ApiResult<SessionRow> {
+    open_with(state, caller, doc, false).await
+}
+
+/// Like `open`; an `agent` session runs Claude: its container joins the agent
+/// network and mounts the harness, and its branch always waits for review.
+pub async fn open_with(
+    state: &SharedState,
+    caller: &Caller,
+    doc: &DocRow,
+    agent: bool,
+) -> ApiResult<SessionRow> {
     if let Some(s) = db::active_session_for(&state.db, &doc.id, &caller.id).await? {
         if let Some(live) = state.sessions.get(&s.id) {
             live.touch();
@@ -204,6 +215,9 @@ pub async fn open(state: &SharedState, caller: &Caller, doc: &DocRow) -> ApiResu
     })
     .await?;
     std::fs::create_dir_all(dir.join("ctl"))?;
+    if agent {
+        crate::workspace::create_dir(&dir.join("agent-home"), own)?;
+    }
 
     let now = db::now();
     let row = SessionRow {
@@ -220,6 +234,7 @@ pub async fn open(state: &SharedState, caller: &Caller, doc: &DocRow) -> ApiResu
         last_active_at: now,
         ended_at: None,
         note: None,
+        agent,
     };
     db::insert_session(&state.db, &row).await?;
     if let Err(e) = start(state, &row, &image).await {
@@ -300,6 +315,17 @@ async fn start(state: &SharedState, s: &SessionRow, image: &str) -> Result<()> {
         ],
         vec!["sleep".into(), "infinity".into()],
     );
+    if s.agent {
+        let toolchain = crate::agent::toolchain::ensure(state).await?;
+        crate::workspace::create_dir(&dir.join("agent-home"), docs::owner_ids(state))?;
+        spec.mounts.push(Mount::rw(
+            state.cfg.host_path(&format!("{rel}/agent-home")),
+            crate::agent::AGENT_HOME,
+        ));
+        spec.mounts
+            .push(Mount::ro(toolchain, crate::agent::TOOLCHAIN_DIR));
+        spec.network_name = state.cfg.agent.network.clone();
+    }
     spec.label = LABEL_SESSION.into();
     spec.labels = vec![("texdojo.session".into(), s.id.clone())];
     spec.env = vec![
@@ -452,6 +478,16 @@ pub async fn save(
     s: &SessionRow,
     message: Option<&str>,
 ) -> Result<(Oid, bool)> {
+    save_with(state, s, message, Vec::new()).await
+}
+
+/// `save`, with extra commit trailers (an agent run's `Run:` and `On-behalf-of:`).
+pub async fn save_with(
+    state: &SharedState,
+    s: &SessionRow,
+    message: Option<&str>,
+    trailers: Vec<(String, String)>,
+) -> Result<(Oid, bool)> {
     let doc = db::get_document(&state.db, &s.document_id)
         .await?
         .context("document gone")?;
@@ -460,7 +496,8 @@ pub async fn save(
         .await?
         .context("identity gone")?;
     let caller = Caller::from_row(&identity);
-    let author = caller.author(state, Some(&s.id));
+    let mut author = caller.author(state, Some(&s.id));
+    author.trailers.extend(trailers);
     let bref = branch_ref(&s.id);
     let msg = message
         .map(str::to_string)
@@ -533,6 +570,7 @@ async fn merge_back(state: &SharedState, s: &SessionRow) -> Result<(SessionStatu
     let _g = lock.lock().await;
     let bref = branch_ref(&s.id);
     let base = Oid::from_str(&s.base)?;
+    let review_always = s.agent;
     let r = with_repo(
         state,
         &s.document_id,
@@ -543,6 +581,13 @@ async fn merge_back(state: &SharedState, s: &SessionRow) -> Result<(SessionStatu
             if tip == base {
                 gitrepo::delete_ref(repo, &bref)?;
                 return Ok((SessionStatus::Closed, "no changes".into(), None));
+            }
+            if review_always {
+                return Ok((
+                    SessionStatus::Review,
+                    "Claude's changes wait for your review".into(),
+                    None,
+                ));
             }
             let head = gitrepo::head(repo)?.context("no main line")?;
             if head == base || gitrepo::is_ancestor(repo, head, tip)? {

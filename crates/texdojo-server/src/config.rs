@@ -72,6 +72,108 @@ pub struct Config {
     pub mirror_url: Option<String>,
     /// SSH private key for mirror pushes.
     pub mirror_key: Option<PathBuf>,
+    /// The Claude agent harness and its model gateway.
+    pub agent: AgentConfig,
+}
+
+/// The Claude agent harness and its model gateway.
+#[derive(Clone)]
+pub struct AgentConfig {
+    /// Key that encrypts stored Claude credentials (SHA-256 of TEXDOJO_SECRET_KEY).
+    pub secret_key: Option<[u8; 32]>,
+    /// Where the model gateway listens; `None` turns it off.
+    pub gateway_listen: Option<String>,
+    /// The base URL agent containers use for the gateway.
+    pub gateway_url: String,
+    /// Internal Docker network agent containers join (their only route out).
+    pub network: Option<String>,
+    /// The Claude API the gateway forwards to.
+    pub upstream: String,
+    /// Extra CA certificates (PEM) to trust for the upstream, e.g. behind a TLS proxy.
+    pub upstream_ca: Option<PathBuf>,
+    /// Where the server image keeps the agent toolchain (Node, SDK, agentd).
+    pub toolchain: PathBuf,
+    pub default_model: String,
+    pub max_turns: u32,
+    pub max_minutes: u64,
+    /// Days to keep transcripts of ended runs; 0 keeps them forever.
+    pub transcript_days: u64,
+    /// Uncached input + cache writes + output tokens per run.
+    pub max_tokens: u64,
+    /// Estimated dollars per run; enforced for API keys only.
+    pub max_usd: f64,
+    pub max_runs: usize,
+    pub web_search: bool,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("secret_key", &self.secret_key.map(|_| "<set>"))
+            .field("gateway_listen", &self.gateway_listen)
+            .field("gateway_url", &self.gateway_url)
+            .field("network", &self.network)
+            .field("upstream", &self.upstream)
+            .field("default_model", &self.default_model)
+            .field("max_turns", &self.max_turns)
+            .field("max_minutes", &self.max_minutes)
+            .field("transcript_days", &self.transcript_days)
+            .field("max_tokens", &self.max_tokens)
+            .field("max_usd", &self.max_usd)
+            .field("max_runs", &self.max_runs)
+            .field("web_search", &self.web_search)
+            .finish()
+    }
+}
+
+impl AgentConfig {
+    fn from_env() -> Result<AgentConfig> {
+        let secret_key = match var("TEXDOJO_SECRET_KEY") {
+            Some(k) if k.trim().len() < 32 => {
+                bail!("TEXDOJO_SECRET_KEY must be at least 32 characters (try `openssl rand -hex 32`)")
+            }
+            Some(k) => {
+                use sha2::Digest;
+                Some(sha2::Sha256::digest(k.trim().as_bytes()).into())
+            }
+            None => None,
+        };
+        let gateway_listen = match var("TEXDOJO_AGENT_GATEWAY_LISTEN") {
+            Some(v) if v == "off" || v == "0" => None,
+            Some(v) => Some(v),
+            None => Some("0.0.0.0:8790".into()),
+        };
+        let on = |name: &str, default: bool| {
+            var(name).map_or(default, |v| {
+                !matches!(v.as_str(), "0" | "false" | "off" | "no")
+            })
+        };
+        Ok(AgentConfig {
+            secret_key,
+            gateway_listen,
+            gateway_url: var("TEXDOJO_AGENT_GATEWAY_URL")
+                .unwrap_or_else(|| "http://texdojo:8790".into())
+                .trim_end_matches('/')
+                .to_string(),
+            network: var("TEXDOJO_AGENT_NETWORK"),
+            upstream: var("TEXDOJO_AGENT_UPSTREAM")
+                .unwrap_or_else(|| "https://api.anthropic.com".into())
+                .trim_end_matches('/')
+                .to_string(),
+            upstream_ca: var("TEXDOJO_AGENT_UPSTREAM_CA").map(PathBuf::from),
+            toolchain: PathBuf::from(
+                var("TEXDOJO_AGENT_TOOLCHAIN").unwrap_or_else(|| "/usr/share/texdojo/agent".into()),
+            ),
+            default_model: var("TEXDOJO_AGENT_MODEL").unwrap_or_else(|| "claude-opus-5-5".into()),
+            max_turns: num("TEXDOJO_AGENT_MAX_TURNS", 100)?,
+            max_minutes: num("TEXDOJO_AGENT_MAX_MINUTES", 60)?,
+            transcript_days: num("TEXDOJO_AGENT_TRANSCRIPT_DAYS", 90)?,
+            max_tokens: num("TEXDOJO_AGENT_MAX_TOKENS", 2_000_000)?,
+            max_usd: num("TEXDOJO_AGENT_MAX_USD", 10.0)?,
+            max_runs: num("TEXDOJO_AGENT_MAX_RUNS", 2)?,
+            web_search: on("TEXDOJO_AGENT_WEB_SEARCH", true),
+        })
+    }
 }
 
 /// Prefixes of environment variables restic and its backends read.
@@ -185,6 +287,7 @@ impl Config {
             restic_env,
             mirror_url: var("TEXDOJO_MIRROR_URL"),
             mirror_key: var("TEXDOJO_MIRROR_KEY").map(PathBuf::from),
+            agent: AgentConfig::from_env()?,
             listen: var("TEXDOJO_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into()),
             base_path,
             token,

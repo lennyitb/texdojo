@@ -28,6 +28,9 @@ services:
       TEXDOJO_SESSION_MEMORY_MB: ${TEXDOJO_SESSION_MEMORY_MB:-2048}
       TEXDOJO_SESSION_IDLE_MINS: ${TEXDOJO_SESSION_IDLE_MINS:-60}
       TEXDOJO_MAX_SESSIONS: ${TEXDOJO_MAX_SESSIONS:-4}
+      # MCP endpoint (<base>/mcp) for claude.ai connectors and Claude Code; see docs/mcp.md.
+      TEXDOJO_MCP: ${TEXDOJO_MCP:-1}
+      TEXDOJO_PUBLIC_URL: ${TEXDOJO_PUBLIC_URL:-}
       # Per-document packages (texdojo.toml) are built on the internal
       # texdojo-packages network, whose only way out is the pkgproxy allowlist.
       TEXDOJO_PACKAGE_NETWORK: texdojo-packages

@@ -33,7 +33,7 @@ const MAX_WORK_BYTES: usize = 1024 * 1024 * 1024;
 /// Largest single file committed from a session.
 const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Where the control socket's folder is mounted in the container.
-const CTL_DIR: &str = "/run/texdojo";
+pub const CTL_DIR: &str = "/run/texdojo";
 
 /// The in-container `texdojo` helper. Perl, because every TeX Live image has it.
 const HELPER: &str = r#"#!/usr/bin/perl
@@ -198,6 +198,23 @@ pub async fn open_with(
     agent: bool,
     fresh: bool,
 ) -> ApiResult<SessionRow> {
+    open_kind(state, caller, doc, agent, fresh, false).await
+}
+
+/// The caller's active MCP session on `doc`, or a new one. Like a plain session (no
+/// network), but each tool call saves and merges, so it ends when idle or when room is needed.
+pub async fn open_mcp(state: &SharedState, caller: &Caller, doc: &DocRow) -> ApiResult<SessionRow> {
+    open_kind(state, caller, doc, false, false, true).await
+}
+
+async fn open_kind(
+    state: &SharedState,
+    caller: &Caller,
+    doc: &DocRow,
+    agent: bool,
+    fresh: bool,
+    mcp: bool,
+) -> ApiResult<SessionRow> {
     if !fresh {
         if let Some(s) = db::active_session_for(&state.db, &doc.id, &caller.id).await? {
             if let Some(live) = state.sessions.get(&s.id) {
@@ -257,6 +274,7 @@ pub async fn open_with(
         ended_at: None,
         note: None,
         agent,
+        mcp,
     };
     db::insert_session(&state.db, &row).await?;
     if let Err(e) = start(state, &row, &image).await {
@@ -281,7 +299,7 @@ async fn make_room(state: &SharedState) -> ApiResult<()> {
         if running.len() < state.cfg.max_sessions.max(1) {
             return Ok(());
         }
-        let mut best: Option<(String, Duration)> = None;
+        let mut best: Option<(String, Duration, bool)> = None;
         for (sid, live) in &running {
             if live.connections.load(Ordering::SeqCst) > 0 || state.agent_runs.has_session(sid) {
                 continue;
@@ -289,15 +307,21 @@ async fn make_room(state: &SharedState) -> ApiResult<()> {
             let Some(row) = db::get_session(&state.db, sid).await? else {
                 continue;
             };
-            if !row.agent {
+            let idle = live.idle_for();
+            // MCP sessions merge after every call; one idle for a minute can simply end
+            let mcp = row.mcp && idle >= Duration::from_secs(60);
+            if !row.agent && !mcp {
                 continue;
             }
-            let idle = live.idle_for();
-            if best.as_ref().is_none_or(|(_, b)| idle > *b) {
-                best = Some((sid.clone(), idle));
+            if best.as_ref().is_none_or(|(_, b, _)| idle > *b) {
+                best = Some((sid.clone(), idle, mcp));
             }
         }
-        let Some((sid, _)) = best else {
+        if let Some((sid, _, true)) = &best {
+            end(state, sid).await?;
+            continue;
+        }
+        let Some((sid, _, _)) = best else {
             return Err(AppError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!(
@@ -789,7 +813,11 @@ pub async fn merge_turn(
     let bref = branch_ref(sid);
     let work = session_dir(state, &s.document_id, sid).join("work");
     let own = docs::owner_ids(state);
-    let msg = format!("Claude: merge chat {sid}");
+    let msg = if s.mcp {
+        format!("Merge {who}'s edits (session {sid})")
+    } else {
+        format!("Claude: merge chat {sid}")
+    };
     let r = with_repo(
         state,
         &s.document_id,
@@ -1156,7 +1184,7 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
 /// `texdojo build` in a session: compiles `commit` with the server's real build (its own
 /// container and limits, the PDF the person sees), and reports the result and errors.
 /// The full log goes to the session's control folder, read-only at /run/texdojo/build.log.
-async fn build_check(state: &SharedState, s: &SessionRow, commit: Oid) -> (String, bool) {
+pub async fn build_check(state: &SharedState, s: &SessionRow, commit: Oid) -> (String, bool) {
     let Ok(Some(doc)) = db::get_document(&state.db, &s.document_id).await else {
         return ("texdojo: the document is gone\n".into(), false);
     };

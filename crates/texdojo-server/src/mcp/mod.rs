@@ -1,0 +1,246 @@
+//! The MCP endpoint (Streamable HTTP, stateless JSON responses) at `<base>/mcp`, so
+//! any Claude (claude.ai custom connectors, Claude Desktop, Claude Code) can work on
+//! documents: list and create them, read and edit files, run a shell in the
+//! document's sandbox, compile, look at pages and read the history.
+//!
+//! Work happens in a per-(document, connection) session like an SSH agent's. Every
+//! tool call that changes files is committed and merged into main right away, and
+//! the session catches up with main before each call, so several Claudes can work
+//! on one document without tracking each other.
+
+pub mod oauth;
+mod tools;
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Extension, Json, Router};
+use serde_json::{json, Value};
+
+use crate::api::ApiResult;
+use crate::auth::Caller;
+use crate::SharedState;
+
+/// Protocol versions this server speaks, newest first.
+const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+const INSTRUCTIONS: &str = "TeX dojo keeps LaTeX documents, each a git repository with its own sandboxed \
+environment (TeX Live, the owner's fonts and classes, packages from the document's texdojo.toml). \
+Name a document by its slug (list_documents). File tools and shell work in a private working copy at \
+/work inside the document's container, which has no network. Every call that changes files is committed \
+under this connection's name and merged into the document's main line immediately, and each call first \
+catches up with main, so the owner and other Claudes see your edits at once. Use compile to build with the \
+real build (the PDF the owner sees) and view_pdf to look at pages. Prefer edit_file for small changes. \
+Build output files (aux, log, pdf) are never committed. Extra packages go in texdojo.toml, then run \
+`texdojo deps apply` in the shell.";
+
+/// Routes outside the bearer-token middleware (they check auth themselves).
+pub fn public_routes() -> Router<SharedState> {
+    Router::new()
+        .route("/mcp", post(handle).get(no_stream).delete(no_session))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(oauth::authorization_server),
+        )
+        .route("/oauth/register", post(oauth::register))
+        .route(
+            "/oauth/authorize",
+            get(oauth::authorize_page).post(oauth::authorize_submit),
+        )
+        .route("/oauth/token", post(oauth::token))
+        .route("/oauth/revoke", post(oauth::revoke))
+}
+
+/// Discovery documents at the host root, where RFC 8414 and RFC 9728 put them for a
+/// server under a base path (`/.well-known/oauth-authorization-server/texdojo`).
+/// The reverse proxy has to send these paths to TeX dojo too.
+pub fn root_routes(base: &str) -> Router<SharedState> {
+    Router::new()
+        .route(
+            &format!("/.well-known/oauth-protected-resource{base}/mcp"),
+            get(oauth::protected_resource),
+        )
+        .route(
+            &format!("/.well-known/oauth-protected-resource{base}"),
+            get(oauth::protected_resource),
+        )
+        .route(
+            &format!("/.well-known/oauth-authorization-server{base}"),
+            get(oauth::authorization_server),
+        )
+        .route(
+            &format!("/.well-known/openid-configuration{base}"),
+            get(oauth::authorization_server),
+        )
+}
+
+/// Owner-only management routes, behind the normal API middleware.
+pub fn owner_routes() -> Router<SharedState> {
+    Router::new()
+        .route("/mcp/connections", get(list_connections))
+        .route("/mcp/connections/{key}", delete(revoke_connection))
+}
+
+async fn list_connections(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+) -> ApiResult<Json<Vec<Value>>> {
+    c.require_owner()?;
+    Ok(Json(oauth::list_connections(&state).await?))
+}
+
+async fn revoke_connection(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    c.require_owner()?;
+    let n = oauth::revoke_connections(&state, &key).await?;
+    if n == 0 {
+        return Err(crate::api::AppError::new(
+            StatusCode::NOT_FOUND,
+            "no active connection with that id or name",
+        ));
+    }
+    Ok(Json(json!({ "revoked": n })))
+}
+
+async fn no_stream() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(axum::http::header::ALLOW, "POST")],
+        "this MCP server answers POST requests only",
+    )
+        .into_response()
+}
+
+async fn no_session() -> Response {
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+async fn handle(State(state): State<SharedState>, headers: HeaderMap, body: Bytes) -> Response {
+    if !state.cfg.mcp {
+        return (StatusCode::NOT_FOUND, "MCP is turned off on this server").into_response();
+    }
+    let Some(caller) = oauth::caller(&state, &headers).await else {
+        let given = headers.contains_key(axum::http::header::AUTHORIZATION);
+        return oauth::challenge(&state, &headers, given.then_some("invalid_token"));
+    };
+    let msg: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(rpc_error(Value::Null, -32700, &format!("parse error: {e}"))),
+            )
+                .into_response()
+        }
+    };
+    match msg {
+        Value::Array(items) => {
+            let mut out = Vec::new();
+            for m in items {
+                if let Some(r) = dispatch(&state, &caller, m).await {
+                    out.push(r);
+                }
+            }
+            if out.is_empty() {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                Json(Value::Array(out)).into_response()
+            }
+        }
+        m => match dispatch(&state, &caller, m).await {
+            Some(r) => Json(r).into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        },
+    }
+}
+
+/// One JSON-RPC message; `None` for notifications and responses.
+async fn dispatch(state: &SharedState, caller: &Caller, m: Value) -> Option<Value> {
+    let id = m.get("id").cloned();
+    let method = m.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = m.get("params").cloned().unwrap_or(Value::Null);
+    let Some(id) = id else {
+        // notifications (initialized, cancelled, ...) need no answer
+        return None;
+    };
+    if method.is_empty() {
+        return None;
+    }
+    let result = match method {
+        "initialize" => {
+            let asked = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let version = VERSIONS
+                .iter()
+                .find(|v| **v == asked)
+                .copied()
+                .unwrap_or(VERSIONS[0]);
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {
+                    "name": "texdojo",
+                    "title": "TeX dojo",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "instructions": INSTRUCTIONS,
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools::definitions() }),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !tools::exists(name) {
+                return Some(rpc_error(id, -32602, &format!("unknown tool {name:?}")));
+            }
+            let started = std::time::Instant::now();
+            let r = tools::call(state, caller, name, &args).await;
+            tracing::info!(
+                tool = name,
+                identity = %caller.name,
+                ok = !r.is_error,
+                ms = started.elapsed().as_millis() as u64,
+                "MCP tool call"
+            );
+            r.to_json()
+        }
+        "resources/list" => json!({ "resources": [] }),
+        "resources/templates/list" => json!({ "resourceTemplates": [] }),
+        "prompts/list" => json!({ "prompts": [] }),
+        _ => {
+            return Some(rpc_error(
+                id,
+                -32601,
+                &format!("method not found: {method}"),
+            ))
+        }
+    };
+    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}

@@ -160,6 +160,7 @@ pub fn router(state: SharedState) -> Router {
             "/agent/runs/{rid}/turns/{turn}/revert",
             post(agent::routes::turn_revert),
         )
+        .merge(crate::mcp::owner_routes())
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_bytes))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -168,13 +169,16 @@ pub fn router(state: SharedState) -> Router {
 
     let api = Router::new()
         .route("/healthz", get(health))
+        .merge(crate::mcp::public_routes().layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
         .merge(protected)
         .with_state(state.clone());
 
     let app = if state.cfg.base_path.is_empty() {
         api
     } else {
-        Router::new().nest(&state.cfg.base_path, api)
+        Router::new()
+            .nest(&state.cfg.base_path, api)
+            .merge(crate::mcp::root_routes(&state.cfg.base_path).with_state(state.clone()))
     };
     app.layer(TraceLayer::new_for_http())
 }
@@ -201,7 +205,7 @@ async fn whoami(State(state): State<SharedState>, Extension(c): Extension<Caller
     })
 }
 
-fn bad(e: impl std::fmt::Display) -> AppError {
+pub(crate) fn bad(e: impl std::fmt::Display) -> AppError {
     AppError::new(StatusCode::BAD_REQUEST, e.to_string())
 }
 
@@ -415,13 +419,13 @@ async fn archive(
 }
 
 #[derive(Deserialize, Default)]
-struct VersionsQuery {
-    limit: Option<usize>,
-    author: Option<String>,
-    rev: Option<String>,
+pub(crate) struct VersionsQuery {
+    pub limit: Option<usize>,
+    pub author: Option<String>,
+    pub rev: Option<String>,
 }
 
-async fn versions(
+pub(crate) async fn versions(
     State(state): State<SharedState>,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,

@@ -39,6 +39,7 @@ texdojo build                   # push, compile, download the PDF
 
 - [Self-hosting](docs/self-hosting.md): configuration, fonts, nginx, SSH, backups, security
 - [Agents](docs/agents.md): identities, SSH sessions, review, `texdojo.toml` packages, shell escape
+- [MCP](docs/mcp.md): use TeX dojo from claude.ai, Claude Desktop and Claude Code (a shell in each document's sandbox)
 - [VS Code](docs/vscode.md): installing the CLI and the LaTeX Workshop recipe
 - [HTTP API](docs/api.md)
 

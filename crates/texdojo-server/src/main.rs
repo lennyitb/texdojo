@@ -12,6 +12,7 @@ mod gitrepo;
 mod image;
 mod layers;
 mod manifest;
+mod mcp;
 mod mirror;
 mod sessions;
 mod ssh;
@@ -57,6 +58,8 @@ pub struct AppState {
     pub agent_runs: agent::runs::Runs,
     /// When each attached volume was last kept alive.
     pub volumes: volumes::Seen,
+    /// Wrong owner tokens on the MCP consent page.
+    pub mcp_throttle: mcp::oauth::Throttle,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -169,6 +172,7 @@ async fn main() -> Result<()> {
         agent_http,
         agent_runs: agent::runs::Runs::default(),
         volumes: volumes::Seen::default(),
+        mcp_throttle: Default::default(),
     });
 
     if state.cfg.token.is_none() {
@@ -308,6 +312,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         agent_http,
         agent_runs: agent::runs::Runs::default(),
         volumes: volumes::Seen::default(),
+        mcp_throttle: Default::default(),
     });
     (state, dir)
 }

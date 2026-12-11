@@ -76,6 +76,12 @@ pub struct Config {
     pub mirror_key: Option<PathBuf>,
     /// The Claude agent harness and its model gateway.
     pub agent: AgentConfig,
+    /// The MCP endpoint and its OAuth server (TEXDOJO_MCP, on by default).
+    pub mcp: bool,
+    /// The server's public URL including the base path, e.g. `https://lenny.zone/texdojo`
+    /// (TEXDOJO_PUBLIC_URL). When unset it comes from the request's Host and
+    /// X-Forwarded-Proto headers.
+    pub public_url: Option<String>,
 }
 
 /// The Claude agent harness and its model gateway.
@@ -300,6 +306,9 @@ impl Config {
             mirror_url: var("TEXDOJO_MIRROR_URL"),
             mirror_key: var("TEXDOJO_MIRROR_KEY").map(PathBuf::from),
             agent: AgentConfig::from_env()?,
+            mcp: var("TEXDOJO_MCP").is_none_or(|v| v != "0" && v != "false"),
+            public_url: var("TEXDOJO_PUBLIC_URL")
+                .map(|u| u.trim().trim_end_matches('/').to_string()),
             listen: var("TEXDOJO_LISTEN").unwrap_or_else(|| "0.0.0.0:8080".into()),
             base_path,
             token,

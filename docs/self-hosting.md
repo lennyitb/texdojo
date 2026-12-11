@@ -26,6 +26,7 @@ Edit `.env`:
 | `TEXDOJO_PDF_KEEP` | PDFs kept per document besides tagged versions. Default 20. |
 | `TEXDOJO_SSH_PORT`, `TEXDOJO_SSH_HOST` | SSH gateway port on the host (2222) and the host name shown in connect lines. |
 | `TEXDOJO_SESSION_MEMORY_MB`, `TEXDOJO_SESSION_IDLE_MINS`, `TEXDOJO_MAX_SESSIONS` | Agent session limits. |
+| `TEXDOJO_PUBLIC_URL`, `TEXDOJO_MCP` | Public URL with the base path, for OAuth (default: from the request's headers); `TEXDOJO_MCP=0` turns the [MCP endpoint](mcp.md) off. |
 | `TEXDOJO_LAYER_MAX_MB` | Size cap of one document's package layer. Default 2048. |
 | `TEXDOJO_BACKUP_AT`, `RESTIC_*`, `AWS_*` | Nightly snapshots; see [Backups](#6-backups). |
 | `TEXDOJO_MIRROR_URL`, `TEXDOJO_MIRROR_KEY` | Optional git mirror; see [Backups](#6-backups). |
@@ -86,6 +87,8 @@ location /texdojo/ {
 ```
 
 Streaming responses also send `X-Accel-Buffering: no`, so nginx passes them through live even if buffering is on elsewhere.
+
+For the [MCP endpoint](mcp.md) under a sub-path, also send the root OAuth discovery paths to TeX dojo (the three `location ^~ /.well-known/...` lines in [mcp.md](mcp.md#reverse-proxy)).
 
 ## 5. Open the SSH port
 

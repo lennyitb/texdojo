@@ -195,6 +195,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AgentCmd,
     },
+    /// MCP connections: Claude apps connected to this server's MCP endpoint.
+    Mcp {
+        #[command(subcommand)]
+        cmd: McpCmd,
+    },
     /// Talk to Claude about a document. `texdojo chat "Tighten the abstract"`
     /// starts an agent run in the linked document's agent session and follows it.
     /// Each turn merges into main (pull to get it); with `--manual` turns wait on
@@ -307,6 +312,16 @@ enum KeyCmd {
     Rm {
         fingerprint: String,
     },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// The endpoint URL to add as a connector, and the Claude Code command.
+    Url,
+    /// Connected apps, with their names and when they were last used.
+    Ls,
+    /// Cut off a connection (by id), or every connection with that name.
+    Revoke { key: String },
 }
 
 #[derive(Subcommand)]
@@ -1001,6 +1016,61 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Agent { cmd } => agent(&client(&cli)?, cmd).await,
+        Cmd::Mcp { cmd } => {
+            let c = client(&cli)?;
+            match cmd {
+                McpCmd::Url => {
+                    let url = format!("{}/mcp", c.base().trim_end_matches('/'));
+                    println!("{url}");
+                    println!();
+                    println!(
+                        "claude.ai: Settings > Connectors > Add custom connector, paste the URL,"
+                    );
+                    println!("then approve it with your owner token on the page that opens.");
+                    println!(
+                        "Claude Code: claude mcp add --transport http --scope user texdojo {url}"
+                    );
+                }
+                McpCmd::Ls => {
+                    let rows: Vec<serde_json::Value> = c.get("/mcp/connections").await?;
+                    if rows.is_empty() {
+                        println!("no connections yet (texdojo mcp url shows how to add one)");
+                    }
+                    let s = |v: &serde_json::Value, k: &str| {
+                        v.get(k).and_then(|x| x.as_str()).unwrap_or("-").to_string()
+                    };
+                    for r in rows {
+                        let state = if r.get("revoked_at").is_some_and(|x| !x.is_null()) {
+                            "revoked".to_string()
+                        } else {
+                            format!("last used {}", s(&r, "last_used_at"))
+                        };
+                        println!(
+                            "{}  {:<16} {:<20} since {}  {}",
+                            s(&r, "id"),
+                            s(&r, "identity"),
+                            s(&r, "client"),
+                            s(&r, "created_at"),
+                            state
+                        );
+                    }
+                }
+                McpCmd::Revoke { key } => {
+                    let r: serde_json::Value = c
+                        .send_json(
+                            Method::DELETE,
+                            &format!("/mcp/connections/{}", enc(key)),
+                            &(),
+                        )
+                        .await?;
+                    println!(
+                        "revoked {} connection(s)",
+                        r.get("revoked").and_then(|v| v.as_u64()).unwrap_or(0)
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Chat {
             cmd,
             prompt,

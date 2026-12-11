@@ -552,6 +552,9 @@ pub struct SessionRow {
     /// Opened for Claude agent runs: on the agent network, always reviewed.
     #[sqlx(default)]
     pub agent: bool,
+    /// Opened by an MCP connection: every tool call saves and merges, so it can end when idle.
+    #[sqlx(default)]
+    pub mcp: bool,
 }
 
 impl SessionRow {
@@ -563,7 +566,7 @@ impl SessionRow {
 pub async fn insert_session(db: &SqlitePool, s: &SessionRow) -> Result<()> {
     sqlx::query(
         "INSERT INTO sessions (id, document_id, identity_id, branch, base, last_commit, container_id, image,
-           status, started_at, last_active_at, agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           status, started_at, last_active_at, agent, mcp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&s.id)
     .bind(&s.document_id)
@@ -577,6 +580,7 @@ pub async fn insert_session(db: &SqlitePool, s: &SessionRow) -> Result<()> {
     .bind(&s.started_at)
     .bind(&s.last_active_at)
     .bind(s.agent)
+    .bind(s.mcp)
     .execute(db)
     .await?;
     Ok(())

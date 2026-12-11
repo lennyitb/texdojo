@@ -122,6 +122,15 @@ A volume is a local folder the editor attaches read-only to a document. Every se
 | DELETE | `/documents/{id}/volumes/{name}` | **owner.** Eject |
 | POST | `/documents/{id}/volumes/heartbeat` | **owner.** Keep all of the document's volumes attached |
 
+## MCP
+
+`POST /mcp` is the [MCP endpoint](mcp.md) (Streamable HTTP, JSON responses). It takes the owner token, an agent token or an OAuth access token, and answers `401` with a `WWW-Authenticate` pointer to `/.well-known/oauth-protected-resource/mcp` otherwise. OAuth lives at `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`, `/oauth/token` and `/oauth/revoke`.
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/mcp/connections` | **owner.** Approved connections: id, identity, app, created, last used, revoked |
+| DELETE | `/mcp/connections/{id or name}` | **owner.** Revoke one connection, or every connection of that name |
+
 ## Server
 
 | Method | Path | Does |

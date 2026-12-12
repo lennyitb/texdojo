@@ -156,6 +156,23 @@ exec "$@""#;
 /// a compile that did not succeed: when the engine was killed (out of memory,
 /// time limit) latexmk records the run as failed, and would otherwise refuse to
 /// rerun until a source file changes.
+/// TeX code run before the main file. LaTeX's paper options (`\documentclass[landscape]`,
+/// `a5paper`, a class's own default size) only set `\paperwidth` and `\paperheight`; the PDF
+/// page stays the engine's default (letter or A4) unless geometry, hyperref or the class sets
+/// it too, so a landscape article came out as a portrait page with its text cut off. This
+/// makes the PDF page follow `\paperwidth` and `\paperheight` at `\begin{document}`, but
+/// only when nothing has set the page size by then (memoir's stock size, geometry, a manual
+/// `\pagewidth`), and it leaves later per-page changes alone. Plain TeX files skip it.
+pub const PAPER_SIZE_PRETEX: &str = concat!(
+    r"\ifdefined\AddToHook",
+    r"\ifdefined\pagewidth\let\TDpw\pagewidth\let\TDph\pageheight",
+    r"\else\let\TDpw\pdfpagewidth\let\TDph\pdfpageheight\fi",
+    r"\edef\TDpwzero{\the\TDpw}\edef\TDphzero{\the\TDph}",
+    r"\AddToHook{begindocument/end}{\ifdim\TDpw=\TDpwzero\relax\ifdim\TDph=\TDphzero\relax",
+    r"\TDpw=\paperwidth\TDph=\paperheight\fi\fi}",
+    r"\fi",
+);
+
 pub fn compile_command(
     engine: Engine,
     main_file: &str,
@@ -176,6 +193,7 @@ pub fn compile_command(
     .iter()
     .map(|s| s.to_string())
     .chain(std::iter::once(format!("-outdir={BUILDDIR}")))
+    .chain(std::iter::once(format!("-usepretex={PAPER_SIZE_PRETEX}")))
     .chain(force.then(|| "-g".to_string()))
     .chain(shell_escape.then(|| "-shell-escape".to_string()))
     .chain(std::iter::once(main_file.to_string()))
@@ -779,6 +797,24 @@ mod tests {
         assert!(!cmd.iter().any(|a| a.contains("shell-escape")));
         assert_eq!(cmd.last().map(String::as_str), Some("main.tex"));
         assert!(!cmd.contains(&"-g".to_string()));
+    }
+
+    #[test]
+    fn pdf_page_follows_paper_size() {
+        let cmd = compile_command(Engine::Pdflatex, "main.tex", false, false);
+        let pre = cmd
+            .iter()
+            .find(|a| a.starts_with("-usepretex="))
+            .expect("pretex");
+        assert!(pre.contains(r"\TDpw=\paperwidth"));
+        // braces balance, or latexmk would hand TeX a broken line
+        let depth = pre.chars().try_fold(0i32, |d, c| match c {
+            '{' => Some(d + 1),
+            '}' => (d > 0).then(|| d - 1),
+            _ => Some(d),
+        });
+        assert_eq!(depth, Some(0));
+        assert_eq!(cmd.last().map(String::as_str), Some("main.tex"));
     }
 
     #[test]

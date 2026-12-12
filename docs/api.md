@@ -22,6 +22,7 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | GET | `/documents/{id}/diff?from=&to=` | Unified diff (text) |
 | POST | `/documents/{id}/tags` | **owner.** `{"name", "rev"?}` |
 | POST | `/documents/{id}/restore` | **owner.** `{"rev"}`: new commit with that version's files |
+| GET | `/documents/{id}/events` | The document's change feed, streamed until the client hangs up (see below) |
 
 ## Builds
 
@@ -153,3 +154,15 @@ Streaming routes answer `application/x-ndjson`: one JSON object per line.
 ```
 
 `exit_code` is `null` when the run was killed at the time limit. Builds see the version's files read-only at `/work` and write to `/build`, so SyncTeX and log paths start with `/work/` (the CLI rewrites them to local paths).
+
+### Change feed
+
+`GET /documents/{id}/events` tells a client (the editor) that the document changed, whoever changed it: a save, the CLI, an MCP tool call, an accepted agent turn, a restore. It opens with the current head, so a client that reconnects learns what it missed, then sends:
+
+```json
+{"type":"head","commit":"<new tip of main>","editor":"claude-ai"}
+{"type":"build","build_id":"...","commit":"...","status":"ok"}
+{"type":"keepalive"}
+```
+
+`head` comes whenever main moves (`editor` is the identity that moved it, left out when unknown). `build` comes when any build of the document ends, `status` as in the builds list; its commit is not always main's (agent turns build their session branch). `keepalive` comes after 20 s of quiet, and the server checks the head again then, so a move it missed still shows up.

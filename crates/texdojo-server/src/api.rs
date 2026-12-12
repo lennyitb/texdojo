@@ -86,6 +86,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/documents/{id}/restore", post(restore))
         .route("/documents/{id}/builds", post(build).get(list_builds))
         .route("/documents/{id}/pdf", get(pdf))
+        .route("/documents/{id}/events", get(crate::events::follow))
         .route("/documents/{id}/output/{*path}", get(get_output))
         .route("/documents/{id}/exec", post(exec))
         .route("/documents/{id}/approve", post(approve))

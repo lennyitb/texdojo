@@ -202,6 +202,7 @@ async fn run_build(
                 None,
             )
             .await?;
+            crate::events::build_ended(state, &doc.id, &build_id, &commit_s, BuildStatus::Error);
             return Err(e);
         }
     };
@@ -269,6 +270,7 @@ async fn run_build(
         pdf_path.as_deref(),
     )
     .await?;
+    crate::events::build_ended(state, &doc.id, &build_id, &commit_s, status);
     if let Err(e) = prune_pdfs(state, &doc.id).await {
         warn!(doc = %doc.id, "pruning PDFs: {e:#}");
     }

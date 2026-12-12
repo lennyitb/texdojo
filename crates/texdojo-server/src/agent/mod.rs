@@ -4,6 +4,7 @@
 
 pub mod credentials;
 pub mod gateway;
+pub mod naming;
 pub mod pricing;
 pub mod routes;
 pub mod runs;

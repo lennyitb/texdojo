@@ -23,7 +23,7 @@ use texdojo_api::{
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::trace::TraceLayer;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::auth::{self, Caller};
 use crate::db::{self, DocRow};
@@ -284,6 +284,23 @@ async fn update_doc(
         }
         d.title = t;
     }
+    if let Some(slug) = req.slug {
+        let slug = slug.trim().to_string();
+        if slug != d.slug {
+            if !texdojo_api::valid_slug(&slug) {
+                return Err(bad("slug must be 1-40 characters of a-z, 0-9 and -"));
+            }
+            if db::slug_taken(&state.db, &slug).await? {
+                return Err(AppError::new(
+                    StatusCode::CONFLICT,
+                    format!("slug {slug:?} is taken"),
+                ));
+            }
+            db::rename_slug(&state.db, &d.id, &d.slug, &slug).await?;
+            info!(id = %d.id, from = %d.slug, to = %slug, "document renamed");
+            d.slug = slug;
+        }
+    }
     if let Some(tags) = req.tags {
         let tags: Vec<String> = tags
             .iter()
@@ -306,7 +323,7 @@ async fn update_doc(
         d.archived = a;
     }
     db::update_meta(&state.db, &d).await?;
-    let d = docs::load(&state, &c, &id).await?;
+    let d = docs::load(&state, &c, &d.id).await?;
     Ok(Json(docs::to_api(&state, &d).await?))
 }
 
@@ -595,6 +612,29 @@ async fn list_builds(
     ))
 }
 
+/// `inline` with the name both as a plain-ASCII fallback and RFC 5987-encoded.
+fn content_disposition(name: &str) -> String {
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && c != '"' && c != '\\' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut enc = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            enc.push(b as char);
+        } else {
+            enc.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("inline; filename=\"{ascii}\"; filename*=UTF-8''{enc}")
+}
+
 async fn pdf(
     State(state): State<SharedState>,
     Extension(c): Extension<Caller>,
@@ -617,6 +657,10 @@ async fn pdf(
         Ok(data) => Ok((
             [
                 (header::CONTENT_TYPE, "application/pdf".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    content_disposition(&texdojo_api::pdf_file_name(&d.title, &d.slug)),
+                ),
                 (
                     header::HeaderName::from_static("x-texdojo-commit"),
                     commit.to_string(),

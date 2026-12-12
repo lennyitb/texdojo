@@ -161,6 +161,41 @@ pub async fn update_meta(db: &SqlitePool, d: &DocRow) -> Result<()> {
     Ok(())
 }
 
+/// Gives a document a new slug. Identity scopes that named the old slug are
+/// pointed at the document's id, so they neither break nor pass to a later
+/// document that takes the old slug.
+pub async fn rename_slug(db: &SqlitePool, id: &str, old: &str, new: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("UPDATE documents SET slug = ?, updated_at = ? WHERE id = ?")
+        .bind(new)
+        .bind(now())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let rows: Vec<(String, String)> = sqlx::query_as("SELECT id, documents FROM identities")
+        .fetch_all(&mut *tx)
+        .await?;
+    for (ident, docs) in rows {
+        let list: Vec<String> = serde_json::from_str(&docs).unwrap_or_default();
+        if list.iter().any(|d| d == old) {
+            let mut out: Vec<String> = Vec::new();
+            for d in list {
+                let d = if d == old { id.to_string() } else { d };
+                if !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+            sqlx::query("UPDATE identities SET documents = ? WHERE id = ?")
+                .bind(to_json(&out))
+                .bind(&ident)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub fn tags_json(tags: &[String]) -> String {
     to_json(tags)
 }
@@ -862,4 +897,58 @@ pub async fn delete_legacy_env(db: &SqlitePool, id: &str) -> Result<()> {
         .execute(db)
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(id: &str, slug: &str) -> DocRow {
+        DocRow {
+            id: id.into(),
+            slug: slug.into(),
+            title: "Lab 8: RC circuits".into(),
+            tags: "[]".into(),
+            engine: "lualatex".into(),
+            main: "main.tex".into(),
+            head: None,
+            manifest_hash: String::new(),
+            packages: "[]".into(),
+            shell_escape_requested: false,
+            shell_escape_approved: false,
+            last_editor: None,
+            created_at: now(),
+            updated_at: now(),
+            archived: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn renaming_a_slug_moves_scopes_to_the_id() {
+        let (state, _dir) = crate::test_state(|_| {}).await;
+        insert_document(&state.db, &doc("d1", "lab-8-rc-circuits"))
+            .await
+            .unwrap();
+        insert_identity(
+            &state.db,
+            &IdentityRow {
+                id: "a1".into(),
+                name: "agent".into(),
+                kind: "agent".into(),
+                token_hash: None,
+                documents: to_json(&["lab-8-rc-circuits".to_string(), "other".to_string()]),
+                created_at: now(),
+            },
+        )
+        .await
+        .unwrap();
+        rename_slug(&state.db, "d1", "lab-8-rc-circuits", "lab08")
+            .await
+            .unwrap();
+        let d = get_document(&state.db, "d1").await.unwrap().unwrap();
+        assert_eq!(d.slug, "lab08");
+        assert!(!slug_taken(&state.db, "lab-8-rc-circuits").await.unwrap());
+        let i = get_identity(&state.db, "a1").await.unwrap().unwrap();
+        assert_eq!(i.documents(), vec!["d1".to_string(), "other".to_string()]);
+    }
 }

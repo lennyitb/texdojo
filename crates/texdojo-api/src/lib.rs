@@ -138,7 +138,10 @@ pub struct Build {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateDocument {
+    /// The friendly name shown in lists and used for exported PDFs.
     pub title: String,
+    /// Short path name; when left out the server asks Claude for one, or makes
+    /// one from the title.
     #[serde(default)]
     pub slug: Option<String>,
     #[serde(default)]
@@ -154,8 +157,12 @@ pub struct CreateDocument {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateDocument {
+    /// The friendly name shown in lists and used for exported PDFs.
     #[serde(default)]
     pub title: Option<String>,
+    /// A new short path name (slug). Scopes that named the old one keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
     #[serde(default)]
@@ -834,6 +841,38 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
+/// The file name an exported PDF gets: the document's friendly name with the
+/// characters file systems refuse taken out, or the slug if nothing is left.
+/// `Lab 8: RC circuits` gives `Lab 8 - RC circuits.pdf`.
+pub fn pdf_file_name(title: &str, slug: &str) -> String {
+    let mut out = String::new();
+    for c in title.trim().chars() {
+        match c {
+            ':' => out.push_str(" -"),
+            '/' | '\\' | '|' => out.push('-'),
+            '*' | '?' | '"' | '<' | '>' => {}
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    let mut name = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    name = name
+        .trim_matches(|c: char| c == '.' || c == ' ')
+        .to_string();
+    if name.chars().count() > 120 {
+        name = name
+            .chars()
+            .take(120)
+            .collect::<String>()
+            .trim_end()
+            .to_string();
+    }
+    if name.is_empty() {
+        name = slug.to_string();
+    }
+    format!("{name}.pdf")
+}
+
 /// Files and folders never committed, whatever the ignore files say.
 pub fn always_ignored(rel: &str) -> bool {
     rel.split('/').any(|c| {
@@ -972,6 +1011,17 @@ mod tests {
             "b6fc4c620b67d95f953a5c1c1230aaab5db5a1b0"
         );
         assert_eq!(git_blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+    }
+
+    #[test]
+    fn pdf_names() {
+        assert_eq!(
+            pdf_file_name("Lab 8: RC circuits", "lab08"),
+            "Lab 8 - RC circuits.pdf"
+        );
+        assert_eq!(pdf_file_name("a/b \\ c?", "x"), "a-b - c.pdf");
+        assert_eq!(pdf_file_name("  ...  ", "lab08"), "lab08.pdf");
+        assert_eq!(pdf_file_name("Résumé", "cv"), "Résumé.pdf");
     }
 
     #[test]

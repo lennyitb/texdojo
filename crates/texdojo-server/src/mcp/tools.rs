@@ -81,10 +81,10 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "create_document",
             "title": "Create a document",
-            "description": "Creates a new document (a git repository and environment) and returns its slug.",
+            "description": "Creates a new document (a git repository and environment) with a friendly name (title) and returns its short path name (slug).",
             "inputSchema": {"type": "object", "properties": {
-                "title": {"type": "string"},
-                "slug": {"type": "string", "description": "Optional: 1-40 characters of a-z, 0-9 and -. Made from the title when left out."},
+                "title": {"type": "string", "description": "The friendly name shown in the owner's document list and used as the exported PDF's file name, e.g. \"Lab 8: RC circuits\"."},
+                "slug": {"type": "string", "description": "Optional short path name: 1-40 characters of a-z, 0-9 and -, used to name the document in these tools and as its SSH user name. Leave it out to let the server pick a short one."},
                 "template": {"type": "string", "description": "article (default: a minimal main.tex), empty, or the slug of a document to copy."}
             }, "required": ["title"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
@@ -584,7 +584,7 @@ async fn create_document(
     let d = docs::create(state, &owner, req).await?;
     if !caller.may_open(&d) {
         let mut scope = caller.documents.clone();
-        scope.push(d.slug.clone());
+        scope.push(d.id.clone());
         db::set_identity_documents(&state.db, &caller.id, &scope).await?;
     }
     Ok(ToolResult::text(format!(

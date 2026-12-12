@@ -72,6 +72,7 @@ texdojo restore submitted && texdojo pull     # new version with an old version'
 texdojo open --rev submitted                  # download and open that version's PDF
 texdojo ls -q report --tag physics            # find documents
 texdojo exec -- kpsewhich lennylab.cls        # run a TeX tool against the head
+texdojo rename "Lab 8: RC circuits" --slug lab08  # friendly name and/or short path name
 texdojo archive                               # hide this document from the list
 texdojo classes sync                          # rebuild the image with the latest class repos
 ```

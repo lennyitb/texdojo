@@ -229,7 +229,9 @@ pub async fn create(
     let main = req.main.clone().unwrap_or_else(|| "main.tex".into());
     check_main(&main)?;
     let tags = check_tags(&req.tags)?;
-    let slug = match &req.slug {
+    let wanted = req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let files = template_files(state, caller, req.template.as_deref(), &main).await?;
+    let slug = match wanted {
         Some(s) => {
             if !valid_slug(s) {
                 return Err(AppError::new(
@@ -243,11 +245,25 @@ pub async fn create(
                     format!("slug {s:?} is taken"),
                 ));
             }
-            s.clone()
+            s.to_string()
         }
-        None => unique_slug(state, &slugify(&title)).await?,
+        None => {
+            // A copied document's text says more than its title alone.
+            let copied = !matches!(
+                req.template.as_deref(),
+                None | Some("article") | Some("empty")
+            );
+            let content = copied
+                .then(|| files.iter().find(|f| f.path == main))
+                .flatten()
+                .map(|f| String::from_utf8_lossy(&f.data).into_owned());
+            let base =
+                crate::agent::naming::suggest_slug(state, &caller.id, &title, content.as_deref())
+                    .await
+                    .unwrap_or_else(|| slugify(&title));
+            unique_slug(state, &base).await?
+        }
     };
-    let files = template_files(state, caller, req.template.as_deref(), &main).await?;
 
     let id = db::new_id();
     let now = db::now();

@@ -54,8 +54,9 @@ enum Cmd {
     Whoami,
     /// Create a document. In a folder with .tex files, uploads them; otherwise starts from a template.
     New {
-        /// Title (default: the folder's name).
+        /// Friendly name, shown in lists and used for exported PDFs (default: the folder's name).
         title: Option<String>,
+        /// Short path name (a-z, 0-9, -); suggested by Claude, or made from the title, when left out.
         #[arg(long)]
         slug: Option<String>,
         /// `article`, `empty`, or a document to copy.
@@ -242,6 +243,17 @@ enum Cmd {
     Backup {
         #[command(subcommand)]
         cmd: BackupCmd,
+    },
+    /// Change a document's friendly name, its short path name (--slug), or both.
+    Rename {
+        /// New friendly name.
+        title: Option<String>,
+        /// New short path name (a-z, 0-9, -). SSH logins and links use the new one.
+        #[arg(long)]
+        slug: Option<String>,
+        /// The document (default: this folder's).
+        #[arg(long)]
+        doc: Option<String>,
     },
     /// Hide a document from the list (or bring it back with --undo).
     Archive {
@@ -844,12 +856,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     bail!("no PDF kept for that version; compile it with `texdojo build --rev`")
                 }
             };
-            let name = format!(
-                "{}{}.pdf",
-                d.slug,
-                rev.as_deref().map(|r| format!("@{r}")).unwrap_or_default()
-            )
-            .replace('/', "_");
+            let base = texdojo_api::pdf_file_name(&d.title, &d.slug);
+            let name = match rev {
+                Some(r) => format!(
+                    "{} @{}.pdf",
+                    base.trim_end_matches(".pdf"),
+                    r.replace('/', "_")
+                ),
+                None => base,
+            };
             let out = std::env::temp_dir().join(name);
             project::write_atomic(&out, &data)?;
             println!("{}", out.display());
@@ -1143,6 +1158,26 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     Ok(exit_code(end.exit_code, end.timed_out))
                 }
             }
+        }
+        Cmd::Rename { title, slug, doc } => {
+            if title.is_none() && slug.is_none() {
+                bail!("give a new name, --slug, or both");
+            }
+            let c = client(&cli)?;
+            let key = doc_key(&c, doc.as_deref())?;
+            let d: Document = c
+                .send_json(
+                    Method::PATCH,
+                    &format!("/documents/{}", enc(&key)),
+                    &UpdateDocument {
+                        title: title.clone(),
+                        slug: slug.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!("{}  {}", d.slug, d.title);
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Archive { doc, undo } => {
             let c = client(&cli)?;

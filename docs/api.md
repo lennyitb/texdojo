@@ -11,9 +11,9 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | GET | `/healthz` | `{"ok", "version"}` (no auth) |
 | GET | `/whoami` | `{"id", "name", "kind", "documents", "ssh"}` |
 | GET | `/documents` | List. Query: `q` (title/slug search), `tag`, `editor` (last editor's name), `archived=true` |
-| POST | `/documents` | **owner.** Create. Body: `{"title", "slug"?, "engine"?, "main"?, "tags"?, "template"?}`; template is `article` (default), `empty`, or another document to copy |
+| POST | `/documents` | **owner.** Create. Body: `{"title", "slug"?, "engine"?, "main"?, "tags"?, "template"?}`; template is `article` (default), `empty`, or another document to copy. `title` is the friendly name (lists, exported PDF name); `slug` is the short path name. Without a slug the server asks Claude for a short one (the caller's stored credential, else the owner's; `TEXDOJO_AI_SLUGS=0` turns this off) and falls back to one made from the title |
 | GET | `/documents/{id}` | One document: head commit, tags, last edit and editor, last build and last good build, shell-escape state, SSH line |
-| PATCH | `/documents/{id}` | **owner.** `{"title"?, "slug"?, "tags"?, "engine"?, "main"?, "archived"?}` |
+| PATCH | `/documents/{id}` | **owner.** `{"title"?, "slug"?, "tags"?, "engine"?, "main"?, "archived"?}`. A new slug frees the old one; agent scopes that named the old slug are moved to the document's id. SSH logins and the git mirror's `{slug}` use the new one |
 | DELETE | `/documents/{id}?confirm=<slug>` | **owner.** Delete for good. Only archived documents |
 | GET | `/documents/{id}/files?rev=` | `{"commit", "files": {"path": "<git blob id>"}}` |
 | PUT | `/documents/{id}/files` | **owner.** Sync: a gzipped tarball whose first entry is `.texdojo/sync.json` = `{"base", "delete": [...], "message"?}`, then the changed files. Makes one commit. `409` if `base` isn't the current head (pull first) |
@@ -29,7 +29,7 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 |---|---|---|
 | POST | `/documents/{id}/builds` | Compile a version. Body (optional): `{"rev"?, "main"?, "engine"?}`. Streams events |
 | GET | `/documents/{id}/builds` | Recent builds: commit, status (`running`, `ok`, `failed`, `timeout`, `error`), time, warnings, whether a PDF is kept |
-| GET | `/documents/{id}/pdf?rev=` | The kept PDF of a version (tags and the last `TEXDOJO_PDF_KEEP` builds keep theirs) |
+| GET | `/documents/{id}/pdf?rev=` | The kept PDF of a version (tags and the last `TEXDOJO_PDF_KEEP` builds keep theirs). `Content-Disposition` names it after the friendly name, e.g. `Lab 8 - RC circuits.pdf` |
 | GET | `/documents/{id}/output/{path}` | A file from the latest build's output folder (log, SyncTeX, aux) |
 | POST | `/documents/{id}/exec` | Run an allowed program (`TEXDOJO_EXEC_ALLOW`) against the head, read-only. Body: `{"cmd": [...]}`. Streams events |
 | POST | `/documents/{id}/approve` | **owner.** `{"approve": true\|false}` (default true): approve or revoke the shell escape `texdojo.toml` asks for |

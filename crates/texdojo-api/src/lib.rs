@@ -783,6 +783,31 @@ pub enum Event {
     Error { message: String },
 }
 
+/// One line of a document's change feed, `GET /documents/{id}/events` (ndjson).
+///
+/// The feed opens with a `head` line for the current main line, so a client that
+/// reconnects learns what it missed. After that: a `head` line whenever main moves
+/// (a save, an MCP edit, an accepted agent turn, a restore...), a `build` line when
+/// any build of the document ends, and a `keepalive` line every 20 s of quiet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum DocEvent {
+    Head {
+        /// The new tip of main; `None` for a document without commits.
+        commit: Option<String>,
+        /// Who moved it (an identity name), when the server knows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        editor: Option<String>,
+    },
+    Build {
+        build_id: String,
+        /// The commit built; not always main (agent turns build their session branch).
+        commit: String,
+        status: BuildStatus,
+    },
+    Keepalive,
+}
+
 /// Git's blob id (SHA-1 of `blob <len>\0<data>`) of a file's contents, in hex.
 pub fn git_blob_id_reader(mut r: impl Read, len: u64) -> std::io::Result<String> {
     use sha1::Digest as _;

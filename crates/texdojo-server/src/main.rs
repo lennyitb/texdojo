@@ -8,6 +8,7 @@ mod builds;
 mod config;
 mod db;
 mod docs;
+mod events;
 mod gitrepo;
 mod image;
 mod layers;
@@ -60,6 +61,8 @@ pub struct AppState {
     pub volumes: volumes::Seen,
     /// Wrong owner tokens on the MCP consent page.
     pub mcp_throttle: mcp::oauth::Throttle,
+    /// Every document's change feed (main moved, build ended).
+    pub doc_events: events::Bus,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -173,6 +176,7 @@ async fn main() -> Result<()> {
         agent_runs: agent::runs::Runs::default(),
         volumes: volumes::Seen::default(),
         mcp_throttle: Default::default(),
+        doc_events: events::bus(),
     });
 
     if state.cfg.token.is_none() {
@@ -313,6 +317,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         agent_runs: agent::runs::Runs::default(),
         volumes: volumes::Seen::default(),
         mcp_throttle: Default::default(),
+        doc_events: events::bus(),
     });
     (state, dir)
 }

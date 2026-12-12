@@ -168,6 +168,7 @@ pub async fn after_commit(
         manifest.shell_escape,
     )
     .await?;
+    crate::events::head_moved(state, doc_id, &head.to_string(), editor);
     let _ = state.mirror_tx.send(doc_id.to_string());
     Ok(())
 }

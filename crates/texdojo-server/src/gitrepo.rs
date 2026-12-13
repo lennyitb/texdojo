@@ -510,9 +510,25 @@ pub fn merge_trees(
     theirs: Oid,
 ) -> Result<std::result::Result<Oid, Vec<String>>> {
     let base = repo.merge_base(ours, theirs)?;
-    let base_tree = repo.find_commit(base)?.tree()?;
-    let ours_tree = repo.find_commit(ours)?.tree()?;
-    let theirs_tree = repo.find_commit(theirs)?.tree()?;
+    merge_tree_ids(
+        repo,
+        tree_of(repo, base)?,
+        tree_of(repo, ours)?,
+        tree_of(repo, theirs)?,
+    )
+}
+
+/// Three-way merges trees: the merged tree, or the paths changed on both sides in
+/// the same places.
+pub fn merge_tree_ids(
+    repo: &Repository,
+    base: Oid,
+    ours: Oid,
+    theirs: Oid,
+) -> Result<std::result::Result<Oid, Vec<String>>> {
+    let base_tree = repo.find_tree(base)?;
+    let ours_tree = repo.find_tree(ours)?;
+    let theirs_tree = repo.find_tree(theirs)?;
     let mut index = repo.merge_trees(&base_tree, &ours_tree, &theirs_tree, None)?;
     if index.has_conflicts() {
         let mut paths = Vec::new();
@@ -526,6 +542,43 @@ pub fn merge_trees(
         return Ok(Err(paths));
     }
     Ok(Ok(index.write_tree_to(repo)?))
+}
+
+/// Paths that differ between two trees (`None` = the empty tree), sorted.
+pub fn changed_paths(repo: &Repository, from: Option<Oid>, to: Oid) -> Result<Vec<String>> {
+    let from = match from {
+        Some(t) => Some(repo.find_tree(t)?),
+        None => None,
+    };
+    let to = repo.find_tree(to)?;
+    let diff = repo.diff_tree_to_tree(from.as_ref(), Some(&to), None)?;
+    let mut out: Vec<String> = diff
+        .deltas()
+        .filter_map(|d| {
+            d.new_file()
+                .path()
+                .or_else(|| d.old_file().path())
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Whether anything besides the main line holds `commit`: a tag on it, or a session
+/// branch that contains it. Such a commit must never be rewritten.
+pub fn is_shared(repo: &Repository, commit: Oid) -> Result<bool> {
+    if tags(repo)?.contains_key(&commit) {
+        return Ok(true);
+    }
+    for r in repo.references_glob(&format!("{SESSION_PREFIX}*"))? {
+        let Some(tip) = r?.target() else { continue };
+        if tip == commit || is_ancestor(repo, commit, tip)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Reads every object in the repository, which checks it decompresses and hashes

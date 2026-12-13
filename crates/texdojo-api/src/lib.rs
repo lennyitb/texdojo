@@ -203,12 +203,22 @@ pub struct FileList {
 /// First entry (`.texdojo/sync.json`) of a sync upload.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncHeader {
-    /// The commit the local copy started from. A sync whose base is not the head is refused with 409.
+    /// The commit the local copy started from. A sync whose base is not the head is
+    /// refused with 409, unless `merge` asks the server to merge it.
     pub base: Option<String>,
     #[serde(default)]
     pub delete: Vec<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// An editor's automatic save: it may replace the head when the head is this
+    /// owner's own autosave commit that nobody else has seen yet.
+    #[serde(default)]
+    pub autosave: bool,
+    /// When `base` is not the head, three-way merge the upload with the head instead
+    /// of refusing; only a clash on the same lines is refused with 409. The client
+    /// must then pull, since the head holds changes its copy lacks.
+    #[serde(default)]
+    pub merge: bool,
 }
 
 /// Path of the sync header inside an upload.
@@ -222,6 +232,12 @@ pub struct SyncResult {
     pub commit: Option<String>,
     /// Whether the sync made a new commit.
     pub committed: bool,
+    /// The upload started from an older version and was merged with the head.
+    #[serde(default)]
+    pub merged: bool,
+    /// The commit replaced the head's unseen autosave commit instead of stacking a new one.
+    #[serde(default)]
+    pub rolled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

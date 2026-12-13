@@ -952,3 +952,62 @@ mod tests {
         assert_eq!(i.documents(), vec!["d1".to_string(), "other".to_string()]);
     }
 }
+
+// ---------------------------------------------------------------- autosaves
+
+/// A document's rolling autosave commit.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AutosaveRow {
+    pub commit_sha: String,
+    pub since: String,
+    pub sealed: bool,
+}
+
+pub async fn get_autosave(pool: &SqlitePool, doc: &str) -> Result<Option<AutosaveRow>> {
+    Ok(sqlx::query_as::<_, AutosaveRow>(
+        "SELECT commit_sha, since, sealed FROM autosaves WHERE document_id = ?",
+    )
+    .bind(doc)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn set_autosave(
+    pool: &SqlitePool,
+    doc: &str,
+    commit: &str,
+    since: &str,
+    sealed: bool,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO autosaves (document_id, commit_sha, since, sealed) VALUES (?, ?, ?, ?)
+         ON CONFLICT(document_id) DO UPDATE SET commit_sha = excluded.commit_sha,
+         since = excluded.since, sealed = excluded.sealed",
+    )
+    .bind(doc)
+    .bind(commit)
+    .bind(since)
+    .bind(sealed)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn seal_autosave(pool: &SqlitePool, doc: &str) -> Result<()> {
+    sqlx::query("UPDATE autosaves SET sealed = 1 WHERE document_id = ?")
+        .bind(doc)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Whether any build of `commit` was started.
+pub async fn commit_built(pool: &SqlitePool, doc: &str, commit: &str) -> Result<bool> {
+    let n: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM builds WHERE document_id = ? AND commit_sha = ?")
+            .bind(doc)
+            .bind(commit)
+            .fetch_one(pool)
+            .await?;
+    Ok(n > 0)
+}

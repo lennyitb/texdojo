@@ -31,6 +31,7 @@ use crate::docs::{self, with_repo};
 use crate::manifest::{self, Manifest};
 use crate::{agent, backup, builds, gitrepo, image, layers, sessions, volumes, SharedState};
 
+#[derive(Debug)]
 pub struct AppError(StatusCode, String);
 
 impl AppError {
@@ -584,6 +585,8 @@ async fn restore(
         deleted: 0,
         commit: Some(head.to_string()),
         committed: true,
+        merged: false,
+        rolled: false,
     }))
 }
 
@@ -1058,6 +1061,8 @@ async fn session_upload(
         deleted: 0,
         commit: s.last_commit.clone(),
         committed: false,
+        merged: false,
+        rolled: false,
     }))
 }
 

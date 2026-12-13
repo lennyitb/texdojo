@@ -356,8 +356,31 @@ fn read_upload(body: &[u8]) -> Result<(SyncHeader, Vec<NewFile>)> {
     Ok((header, files))
 }
 
-/// A sync from the CLI: the uploaded files and deletions become one commit on the
-/// main line, if its base is still the head.
+/// How long a rolling autosave commit keeps absorbing later autosaves.
+pub const AUTOSAVE_ROLL_MINS: i64 = 10;
+
+/// What a sync does to the main line.
+enum SyncOutcome {
+    /// The base is stale and the upload clashes with the head.
+    Refused(String),
+    /// The upload changes nothing.
+    Unchanged(Oid),
+    Committed {
+        commit: Oid,
+        merged: bool,
+        rolled: bool,
+    },
+}
+
+/// A sync from the CLI or the editor: the uploaded files and deletions become one
+/// commit on the main line.
+///
+/// - A stale base is refused with 409, unless the header asks to `merge`: then the
+///   upload is three-way merged with the head, and only a same-line clash is refused.
+/// - An `autosave` replaces the head instead of stacking on it when the head is the
+///   document's rolling autosave commit and nothing else has seen it yet: no build,
+///   tag or session branch holds it, no manual save sealed it, and it is younger than
+///   [`AUTOSAVE_ROLL_MINS`]. A manual save folds into such a commit too, then seals it.
 pub async fn sync(
     state: &SharedState,
     caller: &Caller,
@@ -375,46 +398,145 @@ pub async fn sync(
         .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     let lock = state.doc_lock(&doc.id);
     let _guard = lock.lock().await;
-    let author = caller.author(state, None);
+    let mut author = caller.author(state, None);
     let base = header.base.clone();
-    let message = header
-        .message
-        .clone()
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| "Save".into());
+    let autosave = header.autosave;
+    let merge = header.merge;
+    let message = header.message.clone().filter(|m| !m.trim().is_empty());
     let (written, deleted) = (files.len(), header.delete.len());
     let deletes = header.delete.clone();
-    let outcome = with_repo(state, &doc.id, move |repo| -> Result<std::result::Result<(Oid, bool), String>> {
+
+    // The rolling autosave commit, if one is still open and is the head.
+    let head_now = doc.head.clone();
+    let rolling = match db::get_autosave(&state.db, &doc.id).await? {
+        Some(a) if !a.sealed && Some(&a.commit_sha) == head_now.as_ref() => {
+            let young = db::parse_time(&a.since)
+                .map(|t| {
+                    time::OffsetDateTime::now_utc() - t
+                        < time::Duration::minutes(AUTOSAVE_ROLL_MINS)
+                })
+                .unwrap_or(false);
+            let built = db::commit_built(&state.db, &doc.id, &a.commit_sha).await?;
+            (young && !built).then_some(a)
+        }
+        _ => None,
+    };
+    let roll_commit = rolling
+        .as_ref()
+        .and_then(|a| Oid::from_str(&a.commit_sha).ok());
+    if autosave {
+        author.trailers.push(("Autosave".into(), "true".into()));
+    }
+    let outcome = with_repo(state, &doc.id, move |repo| -> Result<SyncOutcome> {
         let head = gitrepo::head(repo)?;
         let head_s = head.map(|h| h.to_string());
-        if base != head_s {
-            return Ok(Err(format!(
-                "the document changed on the server since your copy (server has {}, you started from {}); run `texdojo pull` first",
-                head_s.as_deref().map(short).unwrap_or("nothing"),
-                base.as_deref().map(short).unwrap_or("nothing"),
-            )));
-        }
-        let tree = gitrepo::apply_changes(repo, head, &files, &deletes)?;
-        if let Some(h) = head {
-            if gitrepo::tree_of(repo, h)? == tree {
-                return Ok(Ok((h, false)));
+        let mut merged = false;
+        let tree = if base == head_s {
+            gitrepo::apply_changes(repo, head, &files, &deletes)?
+        } else {
+            let base_commit = base
+                .as_deref()
+                .and_then(|b| Oid::from_str(b).ok())
+                .filter(|b| repo.find_commit(*b).is_ok());
+            let refused = || {
+                format!(
+                    "the document changed on the server since your copy (server has {}, you started from {}); run `texdojo pull` first",
+                    head_s.as_deref().map(short).unwrap_or("nothing"),
+                    base.as_deref().map(short).unwrap_or("nothing"),
+                )
+            };
+            let (Some(b), Some(h), true) = (base_commit, head, merge) else {
+                return Ok(SyncOutcome::Refused(refused()));
+            };
+            let ours = gitrepo::apply_changes(repo, Some(b), &files, &deletes)?;
+            match gitrepo::merge_tree_ids(
+                repo,
+                gitrepo::tree_of(repo, b)?,
+                ours,
+                gitrepo::tree_of(repo, h)?,
+            )? {
+                Ok(t) => {
+                    merged = true;
+                    t
+                }
+                Err(paths) => {
+                    return Ok(SyncOutcome::Refused(format!(
+                        "your changes clash with newer changes on the server in: {}; pull first",
+                        paths.join(", ")
+                    )))
+                }
             }
+        };
+        let Some(h) = head else {
+            let msg = message.unwrap_or_else(|| "Save".into());
+            let c = gitrepo::commit(repo, MAIN, None, &[], tree, &author, &msg)?;
+            return Ok(SyncOutcome::Committed { commit: c, merged, rolled: false });
+        };
+        if gitrepo::tree_of(repo, h)? == tree {
+            return Ok(SyncOutcome::Unchanged(h));
         }
-        let parents: Vec<Oid> = head.into_iter().collect();
-        let c = gitrepo::commit(repo, MAIN, head, &parents, tree, &author, &message)?;
-        Ok(Ok((c, true)))
+        // Replace the rolling autosave commit when nothing else holds it.
+        let roll = roll_commit == Some(h) && !gitrepo::is_shared(repo, h)?;
+        let parents: Vec<Oid> = if roll {
+            repo.find_commit(h)?.parent_ids().collect()
+        } else {
+            vec![h]
+        };
+        let from = match parents.first() {
+            Some(p) => Some(gitrepo::tree_of(repo, *p)?),
+            None => None,
+        };
+        let msg = if autosave || roll {
+            let paths = gitrepo::changed_paths(repo, from, tree)?;
+            let mut m = edit_message(&paths);
+            if autosave {
+                m.push_str(" (autosave)");
+            }
+            m
+        } else {
+            message.unwrap_or_else(|| "Save".into())
+        };
+        let c = gitrepo::commit(repo, MAIN, Some(h), &parents, tree, &author, &msg)?;
+        Ok(SyncOutcome::Committed { commit: c, merged, rolled: roll })
     })
     .await?;
-    let (commit, committed) = outcome.map_err(|m| AppError::new(StatusCode::CONFLICT, m))?;
+    let (commit, committed, merged, rolled) = match outcome {
+        SyncOutcome::Refused(m) => return Err(AppError::new(StatusCode::CONFLICT, m)),
+        SyncOutcome::Unchanged(h) => (h, false, false, false),
+        SyncOutcome::Committed {
+            commit,
+            merged,
+            rolled,
+        } => (commit, true, merged, rolled),
+    };
     if committed {
+        let since = match (&rolling, rolled) {
+            (Some(a), true) => a.since.clone(),
+            _ => db::now(),
+        };
+        // An autosave opens (or keeps) the rolling commit; a manual save seals it.
+        db::set_autosave(&state.db, &doc.id, &commit.to_string(), &since, !autosave).await?;
         after_commit(state, &doc.id, commit, &caller.name).await?;
+    } else if !autosave {
+        db::seal_autosave(&state.db, &doc.id).await?;
     }
     Ok(SyncResult {
         written,
         deleted,
         commit: Some(commit.to_string()),
         committed,
+        merged,
+        rolled,
     })
+}
+
+/// "Edit a.tex, b.tex" for a list of changed paths, shortened past three.
+fn edit_message(paths: &[String]) -> String {
+    match paths.len() {
+        0 => "Edit".into(),
+        1..=3 => format!("Edit {}", paths.join(", ")),
+        n => format!("Edit {}, {} and {} more", paths[0], paths[1], n - 2),
+    }
 }
 
 pub fn short(sha: &str) -> &str {
@@ -553,4 +675,196 @@ pub async fn migrate_legacy(state: &SharedState) -> Result<()> {
         info!(id = %env.id, %slug, "migrated environment {:?} into a document", env.name);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod autosave_tests {
+    use super::*;
+    use texdojo_api::CreateDocument;
+
+    thread_local!(static DOC: std::cell::RefCell<String> = Default::default());
+    fn doc() -> String {
+        DOC.with(|c| c.borrow().clone())
+    }
+
+    fn upload(header: &SyncHeader, files: &[(&str, &str)]) -> bytes::Bytes {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut add = |path: &str, data: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        add(
+            SYNC_HEADER,
+            serde_json::to_string(header).unwrap().as_bytes(),
+        );
+        for (p, d) in files {
+            add(p, d.as_bytes());
+        }
+        bytes::Bytes::from(b.into_inner().unwrap().finish().unwrap())
+    }
+
+    async fn save(
+        state: &SharedState,
+        owner: &Caller,
+        base: &str,
+        autosave: bool,
+        merge: bool,
+        files: &[(&str, &str)],
+    ) -> ApiResult<SyncResult> {
+        let d = db::get_document(&state.db, &doc()).await.unwrap().unwrap();
+        let h = SyncHeader {
+            base: Some(base.into()),
+            autosave,
+            merge,
+            ..Default::default()
+        };
+        sync(state, owner, &d, upload(&h, files)).await
+    }
+
+    async fn parents(state: &SharedState, c: &str) -> Vec<String> {
+        let c = Oid::from_str(c).unwrap();
+        with_repo(state, &doc(), move |r| {
+            Ok(r.find_commit(c)?
+                .parent_ids()
+                .map(|p| p.to_string())
+                .collect())
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn text(state: &SharedState, c: &str, path: &'static str) -> String {
+        let c = Oid::from_str(c).unwrap();
+        let b = with_repo(state, &doc(), move |r| gitrepo::read_file(r, c, path))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8(b).unwrap()
+    }
+
+    #[tokio::test]
+    async fn autosaves_roll_until_seen_and_stale_saves_merge() {
+        let (state, _dir) = crate::test_state(|_| {}).await;
+        let owner = crate::auth::owner(&state).await;
+        let d = create(
+            &state,
+            &owner,
+            CreateDocument {
+                title: "Roll".into(),
+                slug: Some("roll".into()),
+                engine: None,
+                main: None,
+                tags: vec![],
+                template: Some("empty".into()),
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("create"));
+        DOC.with(|c| *c.borrow_mut() = d.id.clone());
+        let c0 = d.head.clone().unwrap();
+        let lines = "a\nb\nc\nd\ne\nf\ng\nh\n";
+
+        // A first autosave stacks; the next replaces it.
+        let r1 = save(&state, &owner, &c0, true, true, &[("x.tex", lines)])
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(r1.committed && !r1.rolled);
+        let c1 = r1.commit.unwrap();
+        assert_eq!(parents(&state, &c1).await, vec![c0.clone()]);
+        let r2 = save(
+            &state,
+            &owner,
+            &c1,
+            true,
+            true,
+            &[("x.tex", "A\nb\nc\nd\ne\nf\ng\nh\n")],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(r2.rolled);
+        let c2 = r2.commit.unwrap();
+        assert_eq!(parents(&state, &c2).await, vec![c0.clone()]);
+
+        // A stale save (based on the replaced commit) merges with the head.
+        let r3 = save(
+            &state,
+            &owner,
+            &c1,
+            true,
+            true,
+            &[("x.tex", "a\nb\nc\nd\ne\nf\ng\nH\n")],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(r3.merged && r3.rolled);
+        let c3 = r3.commit.unwrap();
+        assert_eq!(text(&state, &c3, "x.tex").await, "A\nb\nc\nd\ne\nf\ng\nH\n");
+
+        // Without `merge` a stale base is still refused; a same-line clash always is.
+        assert!(save(&state, &owner, &c1, true, false, &[("x.tex", "z\n")])
+            .await
+            .is_err());
+        assert!(save(
+            &state,
+            &owner,
+            &c1,
+            true,
+            true,
+            &[("x.tex", "q\nb\nc\nd\ne\nf\ng\nh\n")]
+        )
+        .await
+        .is_err());
+
+        // A tag seals it: the next autosave stacks.
+        let c3o = Oid::from_str(&c3).unwrap();
+        with_repo(&state, &doc(), move |r| gitrepo::tag(r, "v1", c3o))
+            .await
+            .unwrap();
+        let r4 = save(
+            &state,
+            &owner,
+            &c3,
+            true,
+            true,
+            &[("x.tex", "A\nB\nc\nd\ne\nf\ng\nH\n")],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(!r4.rolled);
+        let c4 = r4.commit.unwrap();
+        assert_eq!(parents(&state, &c4).await, vec![c3.clone()]);
+
+        // A manual save folds into the open autosave, then seals it.
+        let r5 = save(
+            &state,
+            &owner,
+            &c4,
+            false,
+            true,
+            &[("x.tex", "A\nB\nC\nd\ne\nf\ng\nH\n")],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(r5.rolled);
+        let c5 = r5.commit.unwrap();
+        assert_eq!(parents(&state, &c5).await, vec![c3.clone()]);
+        let r6 = save(
+            &state,
+            &owner,
+            &c5,
+            true,
+            true,
+            &[("x.tex", "A\nB\nC\nD\ne\nf\ng\nH\n")],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(!r6.rolled);
+        assert_eq!(parents(&state, r6.commit.as_ref().unwrap()).await, vec![c5]);
+    }
 }

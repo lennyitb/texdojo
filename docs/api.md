@@ -16,13 +16,21 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | PATCH | `/documents/{id}` | **owner.** `{"title"?, "slug"?, "tags"?, "engine"?, "main"?, "archived"?}`. A new slug frees the old one; agent scopes that named the old slug are moved to the document's id. SSH logins and the git mirror's `{slug}` use the new one |
 | DELETE | `/documents/{id}?confirm=<slug>` | **owner.** Delete for good. Only archived documents |
 | GET | `/documents/{id}/files?rev=` | `{"commit", "files": {"path": "<git blob id>"}}` |
-| PUT | `/documents/{id}/files` | **owner.** Sync: a gzipped tarball whose first entry is `.texdojo/sync.json` = `{"base", "delete": [...], "message"?}`, then the changed files. Makes one commit. `409` if `base` isn't the current head (pull first) |
+| PUT | `/documents/{id}/files` | **owner.** Sync: a gzipped tarball whose first entry is `.texdojo/sync.json` = `{"base", "delete": [...], "message"?, "autosave"?, "merge"?}`, then the changed files. Makes one commit → `{"written", "deleted", "commit", "committed", "merged", "rolled"}`. `409` if `base` isn't the current head (pull first), unless `merge` is set: then the upload is three-way merged with the head and only a same-line clash answers `409` (see [Autosave](#autosave)) |
 | GET | `/documents/{id}/archive?rev=` | The files of a version as `.tar.gz` |
 | GET | `/documents/{id}/versions?limit=&author=&rev=` | History: `[{"commit", "parents", "author", "agent", "session", "message", "time", "tags", "build"}]` |
 | GET | `/documents/{id}/diff?from=&to=` | Unified diff (text) |
 | POST | `/documents/{id}/tags` | **owner.** `{"name", "rev"?}` |
 | POST | `/documents/{id}/restore` | **owner.** `{"rev"}`: new commit with that version's files |
 | GET | `/documents/{id}/events` | The document's change feed, streamed until the client hangs up (see below) |
+
+### Autosave
+
+The editor saves on its own a second or two after you pause. Each of those saves sets `"autosave": true`, and they fold into one rolling commit instead of hundreds:
+
+- When the head is the document's open autosave commit, the next autosave replaces it (same parent, new files) rather than stacking a new commit. The message lists the files, e.g. `Edit intro.tex, method.tex (autosave)`, and the commit carries an `Autosave: true` trailer.
+- The rolling commit is sealed, so the next autosave starts a new one, as soon as anything else could have seen it: a build of it, a tag on it, an agent or MCP session whose branch holds it, a manual save (which folds its own changes into the open commit first), any other commit on main, or 10 minutes after it started.
+- `"merge": true` lets a save made from an older version land: the server three-way merges it with the head. The client must pull afterwards, since the head now holds changes its copy lacks. The CLI doesn't set it.
 
 ## Builds
 

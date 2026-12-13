@@ -86,6 +86,8 @@ pub fn router(state: SharedState) -> Router {
         .route("/documents/{id}/restore", post(restore))
         .route("/documents/{id}/builds", post(build).get(list_builds))
         .route("/documents/{id}/pdf", get(pdf))
+        .route("/documents/{id}/snippets", get(snippets_info))
+        .route("/documents/{id}/snippets/pdf", get(snippets_pdf))
         .route("/documents/{id}/events", get(crate::events::follow))
         .route("/documents/{id}/output/{*path}", get(get_output))
         .route("/documents/{id}/exec", post(exec))
@@ -360,6 +362,7 @@ async fn delete_doc(
         ));
     }
     let _busy = state.try_busy(&d.id).ok_or_else(AppError::busy)?;
+    crate::snippets::stop_spare(&state, &d.id).await;
     let dir = state.cfg.doc_dir(&d.id);
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -614,6 +617,108 @@ async fn list_builds(
 }
 
 /// `inline` with the name both as a plain-ASCII fallback and RFC 5987-encoded.
+#[derive(Deserialize)]
+struct SnippetPdfQuery {
+    rev: Option<String>,
+    /// Only this snippet's page, from 1.
+    page: Option<u32>,
+}
+
+/// A snippet build's result: the commit, its PDF and its snippets.
+async fn snippet_build(
+    state: &SharedState,
+    d: &DocRow,
+    rev: Option<String>,
+) -> ApiResult<(texdojo_api::SnippetBuild, std::path::PathBuf)> {
+    let commit = with_repo(state, &d.id, move |repo| match rev {
+        Some(r) => gitrepo::resolve(repo, &r),
+        None => gitrepo::head(repo)?.ok_or_else(|| anyhow::anyhow!("no commits")),
+    })
+    .await
+    .map_err(|e| bad(format!("{e:#}")))?
+    .to_string();
+    let path = crate::snippets::result_path(state, &d.id, &commit);
+    let data = tokio::fs::read(&path).await.map_err(|_| {
+        AppError::new(
+            StatusCode::NOT_FOUND,
+            format!(
+                "no snippet build kept for {}; build it first",
+                docs::short(&commit)
+            ),
+        )
+    })?;
+    let built = serde_json::from_slice(&data).map_err(|e| bad(format!("{e:#}")))?;
+    let pdf = state
+        .cfg
+        .doc_dir(&d.id)
+        .join("pdfs")
+        .join(format!("{commit}.pdf"));
+    Ok((built, pdf))
+}
+
+async fn snippets_info(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<RevQuery>,
+) -> ApiResult<Json<texdojo_api::SnippetBuild>> {
+    let d = docs::load(&state, &c, &id).await?;
+    Ok(Json(snippet_build(&state, &d, q.rev).await?.0))
+}
+
+/// The snippet build's (cropped) PDF, or one snippet's page of it with `page`.
+async fn snippets_pdf(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Query(q): Query<SnippetPdfQuery>,
+) -> ApiResult<Response> {
+    let d = docs::load(&state, &c, &id).await?;
+    let (built, path) = snippet_build(&state, &d, q.rev).await?;
+    let pdf = tokio::fs::read(&path)
+        .await
+        .map_err(|_| AppError::new(StatusCode::NOT_FOUND, "the build's PDF is no longer kept"))?;
+    let name = match q.page {
+        None => texdojo_api::pdf_file_name(&d.title, &d.slug),
+        Some(p) => {
+            let s = built
+                .snippets
+                .iter()
+                .find(|s| s.page == Some(p))
+                .ok_or_else(|| {
+                    AppError::new(StatusCode::NOT_FOUND, format!("no snippet on page {p}"))
+                })?;
+            let n = built
+                .snippets
+                .iter()
+                .position(|x| x.line == s.line)
+                .unwrap_or(0)
+                + 1;
+            let title = if s.title.is_empty() {
+                format!("{} - snippet {n}", d.title)
+            } else {
+                s.title.clone()
+            };
+            texdojo_api::pdf_file_name(&title, &format!("{}-{n}", d.slug))
+        }
+    };
+    let out = match q.page {
+        None => pdf,
+        Some(p) => tokio::task::spawn_blocking(move || crate::snippets::page_pdf(&pdf, p))
+            .await?
+            .map_err(|e| bad(format!("{e:#}")))?,
+    };
+    drop(built);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/pdf".to_string()),
+            (header::CONTENT_DISPOSITION, content_disposition(&name)),
+        ],
+        out,
+    )
+        .into_response())
+}
+
 fn content_disposition(name: &str) -> String {
     let ascii: String = name
         .chars()
@@ -696,6 +801,7 @@ async fn get_output(
     let mime = match path.rsplit('.').next().unwrap_or("") {
         "pdf" => "application/pdf",
         "gz" => "application/gzip",
+        "json" => "application/json",
         "log" | "tex" | "txt" | "aux" | "bib" | "cls" | "sty" | "blg" => {
             "text/plain; charset=utf-8"
         }

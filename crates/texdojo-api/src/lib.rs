@@ -73,6 +73,55 @@ pub struct Document {
     pub shell_escape: ShellEscape,
     /// Ready-to-paste SSH line, when the SSH gateway is on.
     pub ssh: Option<String>,
+    /// `document`, or `snippets` when the head's `texdojo.toml` has a `[snippets]` section.
+    #[serde(default = "default_kind")]
+    pub kind: String,
+}
+
+/// A normal LaTeX document.
+pub const KIND_DOCUMENT: &str = "document";
+/// A snippet document: a list of `\snippet{title}` blocks, each built as its own small page.
+pub const KIND_SNIPPETS: &str = "snippets";
+
+fn default_kind() -> String {
+    KIND_DOCUMENT.into()
+}
+
+/// What a snippet build made of each snippet: `GET /documents/{id}/snippets`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SnippetBuild {
+    /// The commit built.
+    pub commit: String,
+    pub snippets: Vec<Snippet>,
+    /// Errors outside any snippet (the preamble, the shared setup, texdojo.toml).
+    pub errors: Vec<SnippetError>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Snippet {
+    /// Line of its `\snippet` command, from 1.
+    pub line: u32,
+    /// Last line that belongs to it.
+    pub end_line: u32,
+    /// From `\snippet{title}`; empty when untitled.
+    pub title: String,
+    /// Its page in the build's PDF, from 1; `None` when it made no page.
+    pub page: Option<u32>,
+    /// Ink bounding box on the uncropped page, in PDF points from the bottom left:
+    /// `[x0, y0, x1, y1]`, with the crop margin already added. The kept PDF is cropped to it.
+    pub bbox: Option<[f64; 4]>,
+    /// Where the cropped page's top-left corner sits on the uncropped page, in points from
+    /// its top-left: subtract it from SyncTeX positions (which are for the uncropped page).
+    #[serde(default)]
+    pub offset: Option<[f64; 2]>,
+    pub errors: Vec<SnippetError>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SnippetError {
+    pub file: String,
+    pub line: u32,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -150,7 +199,7 @@ pub struct CreateDocument {
     pub main: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
-    /// `article` (default), `empty`, or the id or slug of a document to copy.
+    /// `article` (default), `snippets`, `empty`, or the id or slug of a document to copy.
     #[serde(default)]
     pub template: Option<String>,
 }

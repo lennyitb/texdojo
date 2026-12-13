@@ -9,6 +9,9 @@
 //! packages = []
 //! [build]
 //! shell_escape = true
+//! [snippets]            # makes this a snippet document
+//! class = "lennylab"    # the class snippets are set in (article when not installed)
+//! options = "11pt"
 //! ```
 
 use anyhow::{bail, Context, Result};
@@ -28,6 +31,26 @@ struct Raw {
     tex: Section,
     #[serde(default)]
     build: BuildSection,
+    #[serde(default)]
+    snippets: Option<SnippetsSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnippetsSection {
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    options: Option<String>,
+}
+
+/// `[snippets]`: the document is a snippet document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Snippets {
+    /// Document class; the server's default when not set.
+    pub class: Option<String>,
+    /// Class options, as written between `[` and `]`.
+    pub options: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -51,6 +74,7 @@ pub struct Manifest {
     pub apt: Vec<String>,
     pub tex: Vec<String>,
     pub shell_escape: bool,
+    pub snippets: Option<Snippets>,
 }
 
 fn valid_apt(p: &str) -> bool {
@@ -88,7 +112,24 @@ fn valid_tex(p: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
+/// A LaTeX class name: letters, digits, `-` and `_`.
+pub fn valid_class(c: &str) -> bool {
+    !c.is_empty()
+        && c.len() <= 60
+        && c.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+}
+
 impl Manifest {
+    /// `snippets` or `document`.
+    pub fn kind(&self) -> &'static str {
+        if self.snippets.is_some() {
+            texdojo_api::KIND_SNIPPETS
+        } else {
+            texdojo_api::KIND_DOCUMENT
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Manifest> {
         let raw: Raw = toml::from_str(text).context("texdojo.toml")?;
         let clean = |v: Vec<String>, ok: fn(&str) -> bool, kind: &str| -> Result<Vec<String>> {
@@ -113,6 +154,25 @@ impl Manifest {
             apt: clean(raw.apt.packages, valid_apt, "apt")?,
             tex: clean(raw.tex.packages, valid_tex, "tex")?,
             shell_escape: raw.build.shell_escape,
+            snippets: match raw.snippets {
+                None => None,
+                Some(sn) => {
+                    let class = sn
+                        .class
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty());
+                    if let Some(c) = &class {
+                        if !valid_class(c) {
+                            bail!("texdojo.toml: {c:?} is not a valid class name");
+                        }
+                    }
+                    let options = sn.options.unwrap_or_default().trim().to_string();
+                    if options.len() > 200 || options.contains(|c: char| "[]{}\\%#\n".contains(c)) {
+                        bail!("texdojo.toml: [snippets] options must be plain class options, like \"11pt,draft\"");
+                    }
+                    Some(Snippets { class, options })
+                }
+            },
         })
     }
 
@@ -237,5 +297,18 @@ mod tests {
         assert!(Manifest::parse("[tex]\npackages=[\"a b\"]").is_err());
         assert!(Manifest::parse("[unknown]\nx=1").is_err());
         assert!(Manifest::parse("").unwrap() == Manifest::default());
+        assert!(Manifest::parse("[snippets]\nclass=\"x}\\\\input\"").is_err());
+        assert!(Manifest::parse("[snippets]\noptions=\"a]{x}\"").is_err());
+    }
+
+    #[test]
+    fn snippets_section() {
+        let m = Manifest::parse("[snippets]\nclass = \"lennylab\"\noptions = \"11pt\"\n").unwrap();
+        assert_eq!(m.kind(), "snippets");
+        let s = m.snippets.unwrap();
+        assert_eq!(s.class.as_deref(), Some("lennylab"));
+        assert_eq!(s.options, "11pt");
+        assert_eq!(Manifest::parse("[snippets]\n").unwrap().kind(), "snippets");
+        assert_eq!(Manifest::default().kind(), "document");
     }
 }

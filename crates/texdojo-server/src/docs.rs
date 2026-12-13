@@ -122,6 +122,7 @@ pub async fn to_api(state: &SharedState, d: &DocRow) -> Result<Document> {
             approved: d.shell_escape_approved,
         },
         ssh: state.cfg.ssh_line(&d.slug),
+        kind: d.kind.clone(),
     })
 }
 
@@ -166,6 +167,7 @@ pub async fn after_commit(
         &manifest.hash(),
         &manifest.packages(),
         manifest.shell_escape,
+        manifest.kind(),
     )
     .await?;
     crate::events::head_moved(state, doc_id, &head.to_string(), editor);
@@ -186,12 +188,29 @@ async fn template_files(
             data: ARTICLE_TEMPLATE.as_bytes().to_vec(),
             executable: false,
         }]),
+        "snippets" => {
+            let f = |path: &str, text: String| NewFile {
+                path: path.to_string(),
+                data: text.into_bytes(),
+                executable: false,
+            };
+            Ok(vec![
+                f(main, crate::snippets::TEMPLATE_SNIPPETS.into()),
+                f("preamble.tex", crate::snippets::TEMPLATE_PREAMBLE.into()),
+                f(
+                    manifest::FILE,
+                    crate::snippets::template_manifest(&state.cfg.snippets_class),
+                ),
+            ])
+        }
         "empty" => Ok(vec![]),
         other => {
             let src = load(state, caller, other).await.map_err(|_| {
                 AppError::new(
                     StatusCode::BAD_REQUEST,
-                    format!("unknown template {other:?}: use article, empty, or a document's slug"),
+                    format!(
+                        "unknown template {other:?}: use article, snippets, empty, or a document's slug"
+                    ),
                 )
             })?;
             let Some(head) = src.head.clone() else {
@@ -227,7 +246,13 @@ pub async fn create(
             "title must be 1-200 characters",
         ));
     }
-    let main = req.main.clone().unwrap_or_else(|| "main.tex".into());
+    let main = req.main.clone().unwrap_or_else(|| {
+        if req.template.as_deref() == Some("snippets") {
+            crate::snippets::DEFAULT_FILE.into()
+        } else {
+            "main.tex".into()
+        }
+    });
     check_main(&main)?;
     let tags = check_tags(&req.tags)?;
     let wanted = req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
@@ -252,7 +277,7 @@ pub async fn create(
             // A copied document's text says more than its title alone.
             let copied = !matches!(
                 req.template.as_deref(),
-                None | Some("article") | Some("empty")
+                None | Some("article") | Some("empty") | Some("snippets")
             );
             let content = copied
                 .then(|| files.iter().find(|f| f.path == main))
@@ -284,6 +309,7 @@ pub async fn create(
         created_at: now.clone(),
         updated_at: now,
         archived: false,
+        kind: texdojo_api::KIND_DOCUMENT.into(),
     };
     let dir = state.cfg.doc_dir(&id);
     let own = owner_ids(state);
@@ -537,6 +563,7 @@ pub async fn migrate_legacy(state: &SharedState) -> Result<()> {
                     created_at: env.created_at.clone(),
                     updated_at: now,
                     archived: false,
+                    kind: texdojo_api::KIND_DOCUMENT.into(),
                 },
             )
             .await?;

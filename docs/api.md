@@ -11,7 +11,7 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | GET | `/healthz` | `{"ok", "version"}` (no auth) |
 | GET | `/whoami` | `{"id", "name", "kind", "documents", "ssh"}` |
 | GET | `/documents` | List. Query: `q` (title/slug search), `tag`, `editor` (last editor's name), `archived=true` |
-| POST | `/documents` | **owner.** Create. Body: `{"title", "slug"?, "engine"?, "main"?, "tags"?, "template"?}`; template is `article` (default), `empty`, or another document to copy. `title` is the friendly name (lists, exported PDF name); `slug` is the short path name. Without a slug the server asks Claude for a short one (the caller's stored credential, else the owner's; `TEXDOJO_AI_SLUGS=0` turns this off) and falls back to one made from the title |
+| POST | `/documents` | **owner.** Create. Body: `{"title", "slug"?, "engine"?, "main"?, "tags"?, "template"?}`; template is `article` (default), `snippets` (a snippet document, see below), `empty`, or another document to copy. `title` is the friendly name (lists, exported PDF name); `slug` is the short path name. Without a slug the server asks Claude for a short one (the caller's stored credential, else the owner's; `TEXDOJO_AI_SLUGS=0` turns this off) and falls back to one made from the title |
 | GET | `/documents/{id}` | One document: head commit, tags, last edit and editor, last build and last good build, shell-escape state, SSH line |
 | PATCH | `/documents/{id}` | **owner.** `{"title"?, "slug"?, "tags"?, "engine"?, "main"?, "archived"?}`. A new slug frees the old one; agent scopes that named the old slug are moved to the document's id. SSH logins and the git mirror's `{slug}` use the new one |
 | DELETE | `/documents/{id}?confirm=<slug>` | **owner.** Delete for good. Only archived documents |
@@ -31,11 +31,25 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | POST | `/documents/{id}/builds` | Compile a version. Body (optional): `{"rev"?, "main"?, "engine"?}`. Streams events |
 | GET | `/documents/{id}/builds` | Recent builds: commit, status (`running`, `ok`, `failed`, `timeout`, `error`), time, warnings, whether a PDF is kept |
 | GET | `/documents/{id}/pdf?rev=` | The kept PDF of a version (tags and the last `TEXDOJO_PDF_KEEP` builds keep theirs). `Content-Disposition` names it after the friendly name, e.g. `Lab 8 - RC circuits.pdf` |
-| GET | `/documents/{id}/output/{path}` | A file from the latest build's output folder (log, SyncTeX, aux) |
+| GET | `/documents/{id}/output/{path}` | A file from the latest build's output folder (log, SyncTeX, aux; `{stem}.snippets.json` for a snippet document) |
+| GET | `/documents/{id}/snippets?rev=` | A snippet document's build of a version: `{"commit", "snippets": [{"line", "end_line", "title", "page", "bbox", "offset", "errors"}], "errors"}` |
+| GET | `/documents/{id}/snippets/pdf?rev=&page=` | The snippet build's cropped PDF, or with `page` only that snippet's page, named after its title |
 | POST | `/documents/{id}/exec` | Run an allowed program (`TEXDOJO_EXEC_ALLOW`) against the head, read-only. Body: `{"cmd": [...]}`. Streams events |
 | POST | `/documents/{id}/approve` | **owner.** `{"approve": true\|false}` (default true): approve or revoke the shell escape `texdojo.toml` asks for |
 | GET | `/documents/{id}/deps` | Packages in the head's `texdojo.toml`, the layer image and whether it's built |
 | POST | `/documents/{id}/deps/apply` | Build the package layer now. Streams events |
+
+### Snippet documents
+
+A document whose `texdojo.toml` has a `[snippets]` section (`"kind": "snippets"` in its listing) is a snippet document. Its main file (`snippets.tex` from the `snippets` template) holds only snippets, each started by a `\snippet{title}` line (`\snippet[3in]{title}` sets a wider or narrower box) and ended by the next. Lines before the first snippet are shared setup; packages go in an optional `preamble.tex`. The server writes the document wrapper at build time:
+
+```toml
+[snippets]
+class = "lennylab"   # TEXDOJO_SNIPPETS_CLASS, else the first class repo's name, else article
+options = "11pt"
+```
+
+A build runs the engine once (no latexmk) and sets every snippet as its own page, cropped to its ink. One broken snippet does not fail the build: its errors are listed on that snippet. After a build the server keeps the next one warm: an engine in a container with the preamble already loaded, waiting for the body, so the next edit builds in well under a second when only the snippets changed. Any other file changing (the preamble, `texdojo.toml`, figures) makes the next build a cold one. A warm build left unused for 10 minutes is stopped; `TEXDOJO_SNIPPETS_WARM=0` turns them off.
 
 Builds of one document run one at a time (`409` while busy). While the compile image is missing or building, builds answer `503`.
 

@@ -28,6 +28,11 @@ pub struct Config {
     pub base_image: String,
     /// Git URLs of class repos baked into the image.
     pub class_repos: Vec<String>,
+    /// Class new snippet documents use (TEXDOJO_SNIPPETS_CLASS); by default the first class
+    /// repo's name (`lennylab` for `.../lennylab.git`), else `article`.
+    pub snippets_class: String,
+    /// Keep a snippet document's next build loaded and waiting (TEXDOJO_SNIPPETS_WARM, on).
+    pub snippets_warm: bool,
     /// Build the compile image at startup when it is missing.
     pub auto_build: bool,
     /// `uid:gid` compiles run as.
@@ -325,6 +330,15 @@ impl Config {
             base_image: var("TEXDOJO_BASE_IMAGE")
                 .unwrap_or_else(|| "texlive/texlive:latest".into()),
             class_repos: list(&var("TEXDOJO_CLASS_REPOS").unwrap_or_default()),
+            snippets_class: var("TEXDOJO_SNIPPETS_CLASS")
+                .filter(|c| crate::manifest::valid_class(c))
+                .or_else(|| {
+                    list(&var("TEXDOJO_CLASS_REPOS").unwrap_or_default())
+                        .first()
+                        .and_then(|r| repo_class_name(r))
+                })
+                .unwrap_or_else(|| "article".into()),
+            snippets_warm: var("TEXDOJO_SNIPPETS_WARM").is_none_or(|v| v != "0" && v != "false"),
             auto_build: var("TEXDOJO_AUTO_BUILD").is_none_or(|v| v != "0" && v != "false"),
             run_user: var("TEXDOJO_RUN_USER").unwrap_or_else(|| "1000:1000".into()),
             limits,
@@ -409,5 +423,33 @@ mod tests {
         assert!(normalize_base_path("/a b").is_err());
         assert_eq!(parse_hhmm("03:30"), Some(210));
         assert_eq!(parse_hhmm("24:00"), None);
+    }
+}
+
+/// The class a class repo most likely holds: its name without `.git`.
+fn repo_class_name(url: &str) -> Option<String> {
+    let name = url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()?
+        .trim_end_matches(".git")
+        .to_string();
+    crate::manifest::valid_class(&name).then_some(name)
+}
+
+#[cfg(test)]
+mod snippet_class_tests {
+    #[test]
+    fn class_from_repo() {
+        assert_eq!(
+            super::repo_class_name("https://github.com/lennyitb/lennylab.git").as_deref(),
+            Some("lennylab")
+        );
+        assert_eq!(
+            super::repo_class_name("git@github.com:me/myclass").as_deref(),
+            Some("myclass")
+        );
+        assert_eq!(super::repo_class_name("").as_deref(), None);
     }
 }

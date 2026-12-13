@@ -59,7 +59,7 @@ enum Cmd {
         /// Short path name (a-z, 0-9, -); suggested by Claude, or made from the title, when left out.
         #[arg(long)]
         slug: Option<String>,
-        /// `article`, `empty`, or a document to copy.
+        /// `article`, `snippets` (equations and figures, each its own small page), `empty`, or a document to copy.
         #[arg(long)]
         template: Option<String>,
         #[arg(short, long, value_enum)]

@@ -144,6 +144,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             archived: false,
+            kind: texdojo_api::KIND_DOCUMENT.into(),
         };
         assert_eq!(
             super::remote_for("git@github.com:me/texdojo-{slug}.git", &d),

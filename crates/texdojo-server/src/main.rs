@@ -4,6 +4,7 @@ mod agent;
 mod api;
 mod auth;
 mod backup;
+mod boards;
 mod builds;
 mod config;
 mod db;

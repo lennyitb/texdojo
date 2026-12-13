@@ -162,6 +162,10 @@ pub fn router(state: SharedState) -> Router {
             "/agent/runs/{rid}/turns/{turn}/revert",
             post(agent::routes::turn_revert),
         )
+        .route(
+            "/agent/runs/{rid}/turns/{turn}/reviewed",
+            post(agent::routes::turn_reviewed),
+        )
         .merge(crate::mcp::owner_routes())
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_bytes))
         .layer(middleware::from_fn_with_state(

@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +30,15 @@ use crate::api::{ApiResult, AppError};
 use crate::auth::Caller;
 use crate::db::{self, DocRow, IdentityRow, SessionRow};
 use crate::{builds, docs, sessions, SharedState};
+
+/// Resolve turns tried for one clash before it waits for the owner.
+const MAX_RESOLVE_TRIES: u8 = 2;
+
+/// A clash Claude was asked to resolve in its current turn.
+#[derive(Debug, Clone)]
+struct Resolving {
+    clash: sessions::Clash,
+}
 
 /// How long a run may keep going after it was asked to stop.
 const STOP_GRACE: Duration = Duration::from_secs(30);
@@ -312,6 +321,13 @@ pub struct RunHandle {
     finishing: AtomicBool,
     last_message: Mutex<String>,
     pub grant: Arc<Grant>,
+    /// The clash the current turn is resolving, if it is a resolve turn.
+    resolving: Mutex<Option<Resolving>>,
+    /// Resolve turns tried for the clash at hand; back to 0 once a merge lands.
+    resolve_tries: AtomicU8,
+    /// Main's head when the current turn began: messages sent mid-turn tell Claude
+    /// which files the owner changed since.
+    pub turn_main: Mutex<Option<String>>,
 }
 
 impl RunHandle {
@@ -344,6 +360,12 @@ impl RunHandle {
 
     /// Passes a message to Claude; it joins the current turn if there is one.
     pub fn message(&self, text: &str) -> ApiResult<bool> {
+        self.message_with_note(text, None)
+    }
+
+    /// A message with a note from TeX dojo added for Claude only (the transcript keeps
+    /// what the person wrote).
+    pub fn message_with_note(&self, text: &str, note: Option<&str>) -> ApiResult<bool> {
         if self.finishing.load(Ordering::SeqCst) {
             return Err(AppError::new(
                 StatusCode::CONFLICT,
@@ -354,7 +376,11 @@ impl RunHandle {
         *self.last_message.lock().unwrap() = text.to_string();
         let queued = self.in_turn.swap(true, Ordering::SeqCst);
         self.emit("user", json!({"text": text}));
-        self.send(json!({"type": "user", "text": text}));
+        let full = match note {
+            Some(n) => format!("{text}\n\n{n}"),
+            None => text.to_string(),
+        };
+        self.send(json!({"type": "user", "text": full}));
         Ok(queued)
     }
 
@@ -799,6 +825,9 @@ pub async fn start(
         finishing: AtomicBool::new(false),
         last_message: Mutex::new(String::new()),
         grant,
+        resolving: Mutex::new(None),
+        resolve_tries: AtomicU8::new(0),
+        turn_main: Mutex::new(doc.head.clone()),
     });
     state.agent_runs.insert(handle.clone());
     handle.emit(
@@ -818,6 +847,7 @@ pub async fn start(
         minutes: limits.minutes.unwrap_or(state.cfg.agent.max_minutes),
         container,
         builds: Mutex::new(Vec::new()),
+        resolved: Mutex::new(None),
         _conn: sessions::Connection::new(live_session),
     };
     tokio::spawn(launch(ctx, slot, env, input_rx));
@@ -955,8 +985,21 @@ pub async fn set_accept(state: &SharedState, r: &RunRow, mode: AcceptMode) -> Ap
 }
 
 pub async fn list_turns(state: &SharedState, rid: &str) -> Result<Vec<texdojo_api::RunTurn>> {
-    let rows: Vec<(i64, String, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT turn, commit_sha, status, main_commit, at FROM agent_turns WHERE run_id = ? ORDER BY turn",
+    type Row = (
+        i64,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    );
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT turn, commit_sha, status, main_commit, at, kind, resolves_main, resolves_tip, paths, reviewed
+         FROM agent_turns WHERE run_id = ? ORDER BY turn",
     )
     .bind(rid)
     .fetch_all(&state.db)
@@ -969,6 +1012,14 @@ pub async fn list_turns(state: &SharedState, rid: &str) -> Result<Vec<texdojo_ap
             status: r.2,
             main_commit: r.3,
             at: r.4,
+            kind: r.5,
+            resolves_main: r.6,
+            resolves_tip: r.7,
+            paths: r
+                .8
+                .and_then(|p| serde_json::from_str(&p).ok())
+                .unwrap_or_default(),
+            reviewed: r.9,
         })
         .collect())
 }
@@ -981,13 +1032,14 @@ pub async fn revert_turn(
     turn: u32,
 ) -> ApiResult<texdojo_api::RunTurn> {
     caller.require_owner()?;
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT commit_sha, status FROM agent_turns WHERE run_id = ? AND turn = ?")
-            .bind(&r.id)
-            .bind(turn as i64)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some((commit, status)) = row else {
+    let row: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT commit_sha, status, kind, main_commit FROM agent_turns WHERE run_id = ? AND turn = ?",
+    )
+    .bind(&r.id)
+    .bind(turn as i64)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((commit, status, kind, took_in)) = row else {
         return Err(AppError::new(StatusCode::NOT_FOUND, "no such turn"));
     };
     if status != "merged" {
@@ -1006,16 +1058,26 @@ pub async fn revert_turn(
             .bind(&r.id)
             .fetch_one(&state.db)
             .await?;
-        let msg = format!(
-            "Undo Claude's turn {turn}: {}\n\nReverts {commit}.",
-            first_line(&title, 60)
-        );
+        let msg = if kind == "resolve" {
+            format!(
+                "Undo Claude's resolution of the clash with {}'s edits\n\nReverts {commit} against the main line it merged with.",
+                state.cfg.owner_name
+            )
+        } else {
+            format!(
+                "Undo Claude's turn {turn}: {}\n\nReverts {commit}.",
+                first_line(&title, 60)
+            )
+        };
+        // A resolve turn merged main into the chat: undo it against main's side (parent 2),
+        // which puts back the owner's text and drops the chat's clashing change with it.
+        let mainline = if kind == "resolve" { 2 } else { 0 };
         docs::with_repo(
             state,
             &r.document_id,
             move |repo| -> Result<std::result::Result<git2::Oid, Vec<String>>> {
                 let head = crate::gitrepo::head(repo)?.context("no main line")?;
-                match crate::gitrepo::revert_tree(repo, c, head)? {
+                match crate::gitrepo::revert_tree(repo, c, head, mainline)? {
                     Ok(tree) => Ok(Ok(crate::gitrepo::commit(
                         repo,
                         crate::gitrepo::MAIN,
@@ -1045,13 +1107,23 @@ pub async fn revert_turn(
     };
     docs::after_commit(state, &r.document_id, main, &caller.name).await?;
     sqlx::query(
-        "UPDATE agent_turns SET status = 'reverted', main_commit = ? WHERE run_id = ? AND turn = ?",
+        "UPDATE agent_turns SET status = 'reverted', main_commit = ?, reviewed = 1 WHERE run_id = ? AND turn = ?",
     )
     .bind(main.to_string())
     .bind(&r.id)
     .bind(turn as i64)
     .execute(&state.db)
     .await?;
+    if kind == "resolve" {
+        // the clashing turns it carried into main are undone with it
+        sqlx::query(
+            "UPDATE agent_turns SET status = 'reverted' WHERE session_id = ? AND status = 'merged' AND main_commit = ?",
+        )
+        .bind(&r.session_id)
+        .bind(took_in)
+        .execute(&state.db)
+        .await?;
+    }
     // Claude's working copy follows, unless it is mid-turn (the next merge keeps the undo).
     let busy = state
         .agent_runs
@@ -1073,6 +1145,20 @@ pub async fn revert_turn(
         .ok_or_else(|| AppError::new(StatusCode::NOT_FOUND, "no such turn"))
 }
 
+/// Marks a resolve turn as looked at.
+pub async fn mark_reviewed(state: &SharedState, r: &RunRow, turn: u32) -> ApiResult<()> {
+    let n = sqlx::query("UPDATE agent_turns SET reviewed = 1 WHERE run_id = ? AND turn = ?")
+        .bind(&r.id)
+        .bind(turn as i64)
+        .execute(&state.db)
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(AppError::new(StatusCode::NOT_FOUND, "no such turn"));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- driving
 
 struct Drive {
@@ -1086,6 +1172,8 @@ struct Drive {
     container: String,
     /// Builds of this run's commits; the run reports them before it's done.
     builds: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The resolve turn just saved (its clash and commit), for the turn record.
+    resolved: Mutex<Option<(Resolving, git2::Oid)>>,
     /// Keeps the session from ending as idle while the run goes.
     _conn: sessions::Connection,
 }
@@ -1345,9 +1433,17 @@ async fn commit_turn(ctx: &Drive, message: &str, idle: bool) {
             .await
             .unwrap_or(0)
             + 1;
+        let resolved = ctx
+            .resolved
+            .lock()
+            .unwrap()
+            .take()
+            .filter(|(_, c)| *c == tip)
+            .map(|(r, _)| r);
         let _ = sqlx::query(
-            "INSERT OR REPLACE INTO agent_turns (run_id, turn, session_id, document_id, commit_sha, status, at)
-             VALUES (?, ?, ?, ?, ?, 'branch', ?)",
+            "INSERT OR REPLACE INTO agent_turns (run_id, turn, session_id, document_id, commit_sha, status, at,
+               kind, resolves_main, resolves_tip, paths, reviewed)
+             VALUES (?, ?, ?, ?, ?, 'branch', ?, ?, ?, ?, ?, ?)",
         )
         .bind(&h.id)
         .bind(turn)
@@ -1355,6 +1451,11 @@ async fn commit_turn(ctx: &Drive, message: &str, idle: bool) {
         .bind(&ctx.doc.id)
         .bind(tip.to_string())
         .bind(db::now())
+        .bind(if resolved.is_some() { "resolve" } else { "turn" })
+        .bind(resolved.as_ref().map(|r| r.clash.main.to_string()))
+        .bind(resolved.as_ref().map(|r| r.clash.tip.to_string()))
+        .bind(resolved.as_ref().map(|r| serde_json::to_string(&r.clash.paths).unwrap_or_default()))
+        .bind(resolved.is_none())
         .execute(&ctx.state.db)
         .await;
     }
@@ -1398,6 +1499,12 @@ pub(crate) async fn accept_turns(
                 "merge",
                 json!({"status": "merged", "main": main.to_string(), "fast_forward": fast_forward, "turns": turns}),
             );
+            if h.resolve_tries.swap(0, Ordering::SeqCst) > 0 {
+                h.emit(
+                    "resolve",
+                    json!({"status": "merged", "main": main.to_string(), "turns": turns}),
+                );
+            }
         }
         Ok(sessions::TurnMerge::Deferred) => {
             h.emit("merge", json!({"status": "deferred"}));
@@ -1410,6 +1517,15 @@ pub(crate) async fn accept_turns(
             .execute(&state.db)
             .await;
             h.emit("merge", json!({"status": "conflict", "paths": paths}));
+            // Claude is between turns and the run goes on: let it resolve the clash
+            if idle && !h.finishing.load(Ordering::SeqCst) {
+                if h.resolve_tries.load(Ordering::SeqCst) < MAX_RESOLVE_TRIES {
+                    start_resolve(state, h, sid).await;
+                } else {
+                    h.resolve_tries.store(0, Ordering::SeqCst);
+                    h.emit("resolve", json!({"status": "gave_up", "paths": paths}));
+                }
+            }
         }
         Err(e) => {
             h.emit(
@@ -1418,6 +1534,63 @@ pub(crate) async fn accept_turns(
             );
         }
     }
+}
+
+/// Starts a resolve turn: main is merged into Claude's working copy with conflict
+/// markers in the clashing files, and Claude is asked to resolve them, the owner's text
+/// winning where the two contradict. Its commit merges main into the branch, so it then
+/// merges into main cleanly (unless the owner edited the same lines yet again).
+async fn start_resolve(state: &SharedState, h: &RunHandle, sid: &str) {
+    let clash = match sessions::write_clash(state, sid).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            h.emit(
+                "resolve",
+                json!({"status": "error", "message": format!("{e:#}")}),
+            );
+            return;
+        }
+    };
+    let attempt = h.resolve_tries.fetch_add(1, Ordering::SeqCst) + 1;
+    let owner = state.cfg.owner_name.clone();
+    let prompt = resolve_prompt(&owner, &clash.paths, attempt);
+    *h.turn_main.lock().unwrap() = Some(clash.main.to_string());
+    *h.last_message.lock().unwrap() = format!(
+        "resolve the clash with {owner}'s edits in {}",
+        clash.paths.join(", ")
+    );
+    h.emit(
+        "resolve",
+        json!({"status": "started", "paths": clash.paths, "attempt": attempt,
+               "main": clash.main.to_string(), "tip": clash.tip.to_string()}),
+    );
+    *h.resolving.lock().unwrap() = Some(Resolving { clash });
+    h.in_turn.store(true, Ordering::SeqCst);
+    h.send(json!({"type": "user", "text": prompt}));
+}
+
+fn resolve_prompt(owner: &str, paths: &[String], attempt: u8) -> String {
+    let files = paths.join(", ");
+    let again = if attempt > 1 {
+        format!("{owner} edited the same lines again while you resolved the last clash. ")
+    } else {
+        String::new()
+    };
+    format!(
+        "[TeX dojo] {again}While you were working, {owner} edited the same lines you changed in {files}, \
+         so your work could not merge into the main line. /work now holds the main line merged \
+         into your work. In {files}, each clash sits between conflict markers: \
+         `<<<<<<< {ours}` (your version), `||||||| {base}` (the text before either of you \
+         changed it), `=======`, and `>>>>>>> {theirs}` ({owner}'s version).\n\n\
+         Resolve every clash: keep both intents where they fit together; where they directly \
+         contradict, keep {owner}'s text. Change nothing outside the clashes. Remove every marker \
+         line, then run `texdojo build` to check the document still compiles. Finish with one \
+         or two sentences on what you kept from each side.",
+        ours = crate::gitrepo::OURS_LABEL,
+        base = crate::gitrepo::BASE_LABEL,
+        theirs = crate::gitrepo::THEIRS_LABEL,
+    )
 }
 
 /// Commits the session's working copy as one turn; the new commit, if any.
@@ -1437,7 +1610,31 @@ async fn save_turn(ctx: &Drive, message: &str) -> Option<git2::Oid> {
         .ok()
         .flatten()
         .unwrap_or_else(|| ctx.session.clone());
-    match sessions::save_with(&ctx.state, &session, Some(message), trailers).await {
+    // A resolve turn: its commit merges main in, once the markers are gone.
+    let resolving = h.resolving.lock().unwrap().take();
+    let mut merge_parent = None;
+    if let Some(r) = &resolving {
+        let left = sessions::marked_paths(&ctx.state, &session.id, &r.clash.paths)
+            .await
+            .unwrap_or_default();
+        if left.is_empty() {
+            merge_parent = Some(r.clash.main);
+        } else {
+            // Put the clashing files back to Claude's own version: the turn stays unmerged.
+            let _ =
+                sessions::reset_work(&ctx.state, &session.id, r.clash.scratch, r.clash.tip).await;
+            h.emit(
+                "resolve",
+                json!({"status": "failed", "paths": left, "message": "conflict markers were left in the files"}),
+            );
+        }
+    }
+    let saved =
+        sessions::save_with(&ctx.state, &session, Some(message), trailers, merge_parent).await;
+    if let (Some(r), Ok((tip, true)), Some(_)) = (&resolving, &saved, merge_parent) {
+        *ctx.resolved.lock().unwrap() = Some((r.clone(), *tip));
+    }
+    match saved {
         Ok((tip, changed)) => {
             let prev = h.last_turn_tip.lock().unwrap().replace(tip.to_string());
             if !changed {

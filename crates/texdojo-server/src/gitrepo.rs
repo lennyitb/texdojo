@@ -316,10 +316,11 @@ pub fn revert_tree(
     repo: &Repository,
     commit: Oid,
     onto: Oid,
+    mainline: u32,
 ) -> Result<std::result::Result<Oid, Vec<String>>> {
     let c = repo.find_commit(commit)?;
     let o = repo.find_commit(onto)?;
-    let mut index = repo.revert_commit(&c, &o, 0, None)?;
+    let mut index = repo.revert_commit(&c, &o, mainline, None)?;
     if index.has_conflicts() {
         let mut paths = Vec::new();
         for c in index.conflicts()? {
@@ -544,6 +545,88 @@ pub fn merge_tree_ids(
     Ok(Ok(index.write_tree_to(repo)?))
 }
 
+/// The marker labels of [`conflict_tree`].
+pub const OURS_LABEL: &str = "this chat";
+pub const THEIRS_LABEL: &str = "your edits (main)";
+pub const BASE_LABEL: &str = "before both";
+
+/// Merges `theirs` into `ours` like `git merge` would leave a working tree: files that
+/// clash hold both versions between diff3-style conflict markers. Returns that tree and
+/// the clashing paths (empty when the merge is clean). A file deleted on one side and
+/// changed on the other keeps the changed side.
+pub fn conflict_tree(repo: &Repository, ours: Oid, theirs: Oid) -> Result<(Oid, Vec<String>)> {
+    let o = repo.find_commit(ours)?;
+    let t = repo.find_commit(theirs)?;
+    let mut index = repo.merge_commits(&o, &t, None)?;
+    if !index.has_conflicts() {
+        return Ok((index.write_tree_to(repo)?, Vec::new()));
+    }
+    let conflicts: Vec<git2::IndexConflict> =
+        index.conflicts()?.collect::<std::result::Result<_, _>>()?;
+    let mut paths = Vec::new();
+    for c in conflicts {
+        let Some(entry) = c.our.as_ref().or(c.their.as_ref()).or(c.ancestor.as_ref()) else {
+            continue;
+        };
+        let path = String::from_utf8_lossy(&entry.path).into_owned();
+        let data: Vec<u8> = match (&c.our, &c.their) {
+            (Some(our), Some(their)) => {
+                let mut opts = git2::MergeFileOptions::new();
+                opts.ancestor_label(BASE_LABEL)
+                    .our_label(OURS_LABEL)
+                    .their_label(THEIRS_LABEL)
+                    .style_diff3(true);
+                let r = repo.merge_file_from_index(
+                    c.ancestor.as_ref().unwrap_or(our),
+                    our,
+                    their,
+                    Some(&mut opts),
+                )?;
+                r.content().to_vec()
+            }
+            (Some(one), None) | (None, Some(one)) => repo.find_blob(one.id)?.content().to_vec(),
+            (None, None) => continue,
+        };
+        let e = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode: entry.mode,
+            uid: 0,
+            gid: 0,
+            file_size: data.len() as u32,
+            id: repo.blob(&data)?,
+            flags: path.len().min(0xfff) as u16,
+            flags_extended: 0,
+            path: entry.path.clone(),
+        };
+        index.conflict_remove(Path::new(&path))?;
+        index.add(&e)?;
+        paths.push(path);
+    }
+    paths.sort();
+    paths.dedup();
+    Ok((index.write_tree_to(repo)?, paths))
+}
+
+/// Commits `tree` on no branch (a scratch commit, e.g. to move a working copy to it).
+pub fn scratch_commit(repo: &Repository, tree: Oid, parents: &[Oid], message: &str) -> Result<Oid> {
+    let tree = repo.find_tree(tree)?;
+    let parents: Vec<git2::Commit> = parents
+        .iter()
+        .map(|p| repo.find_commit(*p))
+        .collect::<std::result::Result<_, _>>()?;
+    let refs: Vec<&git2::Commit> = parents.iter().collect();
+    Ok(repo.commit(None, &committer()?, &committer()?, message, &tree, &refs)?)
+}
+
+/// Whether text holds a line starting a conflict marker.
+pub fn has_conflict_markers(text: &[u8]) -> bool {
+    text.split(|&b| b == b'\n')
+        .any(|l| l.starts_with(b"<<<<<<< ") || l.starts_with(b">>>>>>> ") || l == b"=======")
+}
+
 /// Paths that differ between two trees (`None` = the empty tree), sorted.
 pub fn changed_paths(repo: &Repository, from: Option<Oid>, to: Oid) -> Result<Vec<String>> {
     let from = match from {
@@ -741,12 +824,74 @@ mod tests {
         // A later, unrelated change on top; reverting the turn keeps it.
         let t = apply_changes(&repo, Some(c2), &[file("b", "later\n")], &[]).unwrap();
         let c3 = commit(&repo, MAIN, Some(c2), &[c2], t, &me(), "later").unwrap();
-        let tree = revert_tree(&repo, c2, c3).unwrap().unwrap();
+        let tree = revert_tree(&repo, c2, c3, 0).unwrap().unwrap();
         let c4 = commit(&repo, MAIN, Some(c3), &[c3], tree, &me(), "revert").unwrap();
         let files = list_files(&repo, Some(c4)).unwrap();
         assert!(
             files.contains_key("b") && files.contains_key("gone") && !files.contains_key("d/new")
         );
         assert_eq!(read_file(&repo, c4, "a").unwrap().unwrap(), b"1\n2\n3\n");
+    }
+
+    #[test]
+    fn conflict_tree_marks_clashes_and_merges_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init(&dir.path().join("repo.git")).unwrap();
+        let base = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        let t0 = apply_changes(
+            &repo,
+            None,
+            &[file("a.tex", base), file("b.tex", "b\n")],
+            &[],
+        )
+        .unwrap();
+        let c0 = commit(&repo, MAIN, None, &[], t0, &me(), "base").unwrap();
+        // the chat: changes line 2 of a.tex, and b.tex
+        let t1 = apply_changes(
+            &repo,
+            Some(c0),
+            &[
+                file("a.tex", "one\nTWO (chat)\nthree\nfour\nfive\nsix\n"),
+                file("b.tex", "b chat\n"),
+            ],
+            &[],
+        )
+        .unwrap();
+        let chat = commit(
+            &repo,
+            "refs/heads/session/x",
+            None,
+            &[c0],
+            t1,
+            &me(),
+            "chat",
+        )
+        .unwrap();
+        // main: changes line 2 too, and line 6
+        let t2 = apply_changes(
+            &repo,
+            Some(c0),
+            &[file("a.tex", "one\nTWO (me)\nthree\nfour\nfive\nSIX\n")],
+            &[],
+        )
+        .unwrap();
+        let main = commit(&repo, MAIN, Some(c0), &[c0], t2, &me(), "me").unwrap();
+
+        let (tree, paths) = conflict_tree(&repo, chat, main).unwrap();
+        assert_eq!(paths, vec!["a.tex".to_string()]);
+        let s = scratch_commit(&repo, tree, &[chat, main], "scratch").unwrap();
+        let a = String::from_utf8(read_file(&repo, s, "a.tex").unwrap().unwrap()).unwrap();
+        assert!(a.contains("<<<<<<< this chat\nTWO (chat)\n||||||| before both\ntwo\n=======\nTWO (me)\n>>>>>>> your edits (main)\n"), "{a}");
+        assert!(a.ends_with("SIX\n"));
+        assert!(has_conflict_markers(a.as_bytes()));
+        let b = read_file(&repo, s, "b.tex").unwrap().unwrap();
+        assert_eq!(b, b"b chat\n");
+        assert!(!has_conflict_markers(&b));
+        // no ref moved
+        assert_eq!(head(&repo).unwrap(), Some(main));
+        assert_eq!(ref_tip(&repo, "refs/heads/session/x").unwrap(), Some(chat));
+        // a session branch holding main makes it shared
+        assert!(is_shared(&repo, c0).unwrap());
+        assert!(!is_shared(&repo, main).unwrap());
     }
 }

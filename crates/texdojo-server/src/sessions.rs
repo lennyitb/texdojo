@@ -629,7 +629,7 @@ pub async fn save(
     s: &SessionRow,
     message: Option<&str>,
 ) -> Result<(Oid, bool)> {
-    save_with(state, s, message, Vec::new()).await
+    save_with(state, s, message, Vec::new(), None).await
 }
 
 /// `save`, with extra commit trailers (an agent run's `Run:` and `On-behalf-of:`).
@@ -638,6 +638,7 @@ pub async fn save_with(
     s: &SessionRow,
     message: Option<&str>,
     trailers: Vec<(String, String)>,
+    merge_parent: Option<Oid>,
 ) -> Result<(Oid, bool)> {
     let doc = db::get_document(&state.db, &s.document_id)
         .await?
@@ -656,11 +657,13 @@ pub async fn save_with(
     let (tip, committed) = with_repo(state, &doc.id, move |repo| {
         let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
         let tree = gitrepo::tree_from_files(repo, &files)?;
-        if gitrepo::tree_of(repo, tip)? == tree {
+        // a resolve turn: the commit merges main into the branch
+        let parents: Vec<Oid> = std::iter::once(tip).chain(merge_parent).collect();
+        if gitrepo::tree_of(repo, tip)? == tree && merge_parent.is_none() {
             return Ok((tip, false));
         }
         Ok((
-            gitrepo::commit(repo, &bref, Some(tip), &[tip], tree, &author, &msg)?,
+            gitrepo::commit(repo, &bref, Some(tip), &parents, tree, &author, &msg)?,
             true,
         ))
     })
@@ -870,6 +873,105 @@ pub async fn merge_turn(
         docs::after_commit(state, &s.document_id, *main, &who).await?;
     }
     Ok(r.0)
+}
+
+/// A clash between a chat's branch and main, written out for Claude to resolve.
+#[derive(Debug, Clone)]
+pub struct Clash {
+    /// The branch tip and main-line head that clash.
+    pub tip: Oid,
+    pub main: Oid,
+    /// The scratch commit whose files (with conflict markers) are now in `/work`.
+    pub scratch: Oid,
+    pub paths: Vec<String>,
+}
+
+/// Merges main into an agent session's working copy the way `git merge` leaves a working
+/// tree: clashing files get conflict markers. The branch itself does not move. None when
+/// the branch and main no longer clash.
+pub async fn write_clash(state: &SharedState, sid: &str) -> Result<Option<Clash>> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    let live = state.sessions.get(sid);
+    let _sg = match &live {
+        Some(l) => Some(l.lock.lock().await),
+        None => None,
+    };
+    let lock = state.doc_lock(&s.document_id);
+    let _g = lock.lock().await;
+    let bref = branch_ref(sid);
+    let work = session_dir(state, &s.document_id, sid).join("work");
+    let own = docs::owner_ids(state);
+    with_repo(
+        state,
+        &s.document_id,
+        move |repo| -> Result<Option<Clash>> {
+            let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+            let main = gitrepo::head(repo)?.context("no main line")?;
+            let (tree, paths) = gitrepo::conflict_tree(repo, tip, main)?;
+            if paths.is_empty() {
+                return Ok(None);
+            }
+            let scratch =
+                gitrepo::scratch_commit(repo, tree, &[tip, main], "Clash with main (scratch)")?;
+            gitrepo::sync_dir(repo, tip, scratch, &work, own)?;
+            Ok(Some(Clash {
+                tip,
+                main,
+                scratch,
+                paths,
+            }))
+        },
+    )
+    .await
+}
+
+/// Puts an agent session's working copy back from `from`'s files to `to`'s.
+pub async fn reset_work(state: &SharedState, sid: &str, from: Oid, to: Oid) -> Result<()> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    let live = state.sessions.get(sid);
+    let _sg = match &live {
+        Some(l) => Some(l.lock.lock().await),
+        None => None,
+    };
+    let work = session_dir(state, &s.document_id, sid).join("work");
+    let own = docs::owner_ids(state);
+    with_repo(state, &s.document_id, move |repo| {
+        gitrepo::sync_dir(repo, from, to, &work, own)
+    })
+    .await?;
+    Ok(())
+}
+
+/// Which of `paths` in an agent session's working copy still hold conflict markers.
+pub async fn marked_paths(state: &SharedState, sid: &str, paths: &[String]) -> Result<Vec<String>> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    let dir = session_dir(state, &s.document_id, sid).join("work");
+    let paths = paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter(|p| {
+                // Claude controls /work: never follow a link out of it
+                let Ok(root) = dir.canonicalize() else {
+                    return false;
+                };
+                match dir.join(p).canonicalize() {
+                    Ok(real) if real.starts_with(&root) && real.is_file() => std::fs::read(real)
+                        .map(|d| gitrepo::has_conflict_markers(&d))
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(Into::into)
 }
 
 /// After main changed under an idle agent session whose branch it already holds

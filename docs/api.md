@@ -90,8 +90,9 @@ Builds of one document run one at a time (`409` while busy). While the compile i
 | POST | `/agent/runs/{rid}/interrupt` | End the current turn; the run stays open for the next message |
 | POST | `/agent/runs/{rid}/model` | `{"model"?, "effort"?}`: switch model or effort from the next request on |
 | POST | `/agent/runs/{rid}/accept` | **owner.** `{"mode": "auto"\|"manual"}`. Switching to `auto` merges the turns waiting on the branch (`409` listing paths if they conflict with main) |
-| GET | `/agent/runs/{rid}/turns` | The run's turns: `[{"turn", "commit", "status": "branch"\|"merged"\|"conflict"\|"reverted", "main_commit", "at"}]` |
-| POST | `/agent/runs/{rid}/turns/{n}/revert` | **owner.** Undo a merged turn on main as a new commit (`409` when later changes touch the same lines). An idle chat follows main |
+| GET | `/agent/runs/{rid}/turns` | The run's turns: `[{"turn", "commit", "status": "branch"\|"merged"\|"conflict"\|"reverted", "main_commit", "at", "kind": "turn"\|"resolve", "resolves_main", "resolves_tip", "paths", "reviewed"}]` |
+| POST | `/agent/runs/{rid}/turns/{n}/revert` | **owner.** Undo a merged turn on main as a new commit (`409` when later changes touch the same lines). An idle chat follows main. Undoing a resolve turn puts back the owner's text and drops the clashing change it carried in |
+| POST | `/agent/runs/{rid}/turns/{n}/reviewed` | **owner.** Mark a resolve turn as looked at |
 | POST | `/agent/runs/{rid}/stop` | End the run. What Claude changed is committed first |
 | GET | `/agent/usage?since=` | Usage since an RFC 3339 time or `7d` (default 30 days): `{"since", "runs", "total", "by_requester", "by_document", "by_model"}`. Owners see everyone's |
 
@@ -108,6 +109,7 @@ Run events carry a sequence number, `{"seq", "type", ...}`:
 | `commit` | `{"commit", "branch", "message"}`: the turn's work, committed on the session branch |
 | `merge` | `{"status": "merged", "main", "fast_forward", "turns"}`, `{"status": "conflict", "paths"}`, `{"status": "deferred"}` (Claude is still working; merged after the turn), or `{"status": "error", "message"}` |
 | `revert` | `{"turn", "main"}`: a turn was undone on main |
+| `resolve` | A turn clashed with the owner's edits: `{"status": "started", "paths", "attempt", "main", "tip"}` (Claude was asked to resolve it), `{"status": "merged", "main", "turns"}`, `{"status": "failed", "paths", "message"}` (markers left), `{"status": "gave_up", "paths"}` (after two tries the turn waits for review) or `{"status": "error", "message"}` |
 | `build` | `{"status": "started"\|"ok"\|"failed"\|"timeout"\|"error"\|"skipped", "build_id", "commit", ...}` |
 | `usage` | Usage so far |
 | `limit` | `{"limit": "turns"\|"minutes"\|"tokens"\|"dollars"}` |
@@ -116,6 +118,8 @@ Run events carry a sequence number, `{"seq", "type", ...}`:
 | `done` | `{"status", "limit"}`: the last event |
 
 In accept-edits mode (`"accept": "auto"`) each turn's commit merges into main right away: a fast-forward when main hasn't moved, else a merge commit, after which the session's `/work` is updated in place. Before each turn the chat also catches up with main, so Claude sees the owner's latest edits. Agent sessions still end in `review` if anything is left unmerged.
+
+When a turn clashes with main (the owner edited the same lines during the turn), the same chat gets a **resolve turn** right away: main is merged into `/work` with diff3 conflict markers (`<<<<<<< this chat`, `||||||| before both`, `=======`, `>>>>>>> your edits (main)`) in the clashing files, and Claude is asked to keep both intents, keep the owner's text where they contradict, remove the markers and build. The resolve turn's commit has main as its second parent, so it merges cleanly. It is recorded as a turn with `"kind": "resolve"` and `"reviewed": false`. If markers are left, the clashing files go back to Claude's version; after two tries the turn waits for review as before. A message sent mid-turn carries a note for Claude naming the files the owner changed on main since the turn began.
 
 Agent containers don't call these. They reach only the model gateway (port 8790 on the internal `texdojo-agents` network), which accepts `POST /v1/messages` and `/v1/messages/count_tokens` with a per-run placeholder token and forwards them with the real credential.
 

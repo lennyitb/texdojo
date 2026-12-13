@@ -624,6 +624,29 @@ pub struct RunTurn {
     /// The main-line commit that took it in (or reverted it).
     pub main_commit: Option<String>,
     pub at: String,
+    /// `turn`, or `resolve`: a turn TeX dojo started so Claude would resolve a clash
+    /// between its work and the owner's edits.
+    #[serde(default = "turn_kind")]
+    pub kind: String,
+    /// A resolve turn: the owner's main line it merged with, and the chat's tip before it.
+    #[serde(default)]
+    pub resolves_main: Option<String>,
+    #[serde(default)]
+    pub resolves_tip: Option<String>,
+    /// A resolve turn: the files that clashed.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// False for a resolve turn the owner hasn't looked at yet.
+    #[serde(default = "yes")]
+    pub reviewed: bool,
+}
+
+fn turn_kind() -> String {
+    "turn".into()
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A read-only folder attached to a document (`/volumes/<name>` in its containers).

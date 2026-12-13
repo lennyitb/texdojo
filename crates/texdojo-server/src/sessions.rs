@@ -1100,6 +1100,15 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
                 }
             }
         }
+        "board" => {
+            let s = db::get_session(&state.db, &sid)
+                .await?
+                .context("no such session")?;
+            let work = session_dir(&state, &s.document_id, &s.id).join("work");
+            let (text, c) = board_command(&state, &s, &live, &work, &args[1..]).await;
+            out.push_str(&text);
+            code = c;
+        }
         "status" => {
             let s = db::get_session(&state.db, &sid)
                 .await?
@@ -1152,6 +1161,7 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
                  texdojo save [-m message]   commit the working copy to the session branch\n  \
                  texdojo status              show the session and whether the main line moved\n  \
                  texdojo deps apply          rebuild packages from texdojo.toml and restart\n  \
+                 texdojo board help          snippet boards: try variants of a figure without touching the document\n  \
                  texdojo end                 end the session and merge (or flag) the branch\n\
                  Compile with: latexmk -lualatex main.tex\n",
             );
@@ -1396,6 +1406,185 @@ pub fn repack_upload(body: &[u8], uid: u64, gid: u64) -> Result<(Vec<u8>, usize)
         n += 1;
     }
     Ok((b.into_inner()?, n))
+}
+
+const BOARD_HELP: &str = "texdojo board: snippet boards, files of \\snippet{title} variants in .snippets/ that build with the document's preamble\n  \
+texdojo board ls                              list the boards\n  \
+texdojo board new [name] --from <label>       a board linked to the figure with that \\label (first variant: Original)\n  \
+texdojo board new [name] --line N [--end M] [--file f]   ...or the figure around line N, or exactly lines N-M\n  \
+texdojo board new <name>                      an empty board\n  \
+texdojo board build <name>                    save, then build the board; prints each snippet's page and errors\n  \
+texdojo board promote <name> <snippet> [--force]   put a variant (title or number) into the linked figure\n";
+
+/// `texdojo board ...` in a session: works on the working copy at `work`.
+async fn board_command(
+    state: &SharedState,
+    s: &SessionRow,
+    live: &Arc<Live>,
+    work: &std::path::Path,
+    args: &[String],
+) -> (String, i32) {
+    use crate::boards::{self, text};
+    let read = |p: &str| -> Option<String> {
+        crate::workspace::read_file(work, p)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    };
+    let existing = || -> Vec<String> {
+        std::fs::read_dir(work.join(texdojo_api::BOARDS_DIR))
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        let n = n.strip_suffix(".tex")?.to_string();
+                        text::valid_name(&n).then_some(n)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let flag = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let positional: Vec<&String> = {
+        let mut v = Vec::new();
+        let mut i = 1;
+        while i < args.len() {
+            if args[i].starts_with("--") {
+                i += if args[i] == "--force" { 1 } else { 2 };
+                continue;
+            }
+            v.push(&args[i]);
+            i += 1;
+        }
+        v
+    };
+    let Ok(Some(doc)) = db::get_document(&state.db, &s.document_id).await else {
+        return ("texdojo: the document is gone\n".into(), 1);
+    };
+    let own = docs::owner_ids(state);
+    let write = |p: &str, t: &str| -> Result<()> {
+        let dest = crate::workspace::resolve(work, p)?;
+        if let Some(parent) = dest.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent)?;
+                own.apply(parent);
+            }
+        }
+        std::fs::write(&dest, t)?;
+        own.apply(&dest);
+        Ok(())
+    };
+    match args.first().map(String::as_str).unwrap_or("help") {
+        "ls" | "list" => {
+            let mut out = String::new();
+            let mut names = existing();
+            names.sort();
+            for n in &names {
+                let b = boards::board_of(n, &read(&text::board_path(n)).unwrap_or_default());
+                let link = b
+                    .link
+                    .map(|l| format!(" -> {} in {}", l.label.unwrap_or(l.env), l.file))
+                    .unwrap_or_default();
+                out.push_str(&format!("{n}{link}: {}\n", b.snippets.join(" | ")));
+            }
+            if names.is_empty() {
+                out.push_str("no boards yet; texdojo board new --from <label> makes one\n");
+            }
+            (out, 0)
+        }
+        "new" => {
+            let req = texdojo_api::NewBoard {
+                name: positional.first().map(|s| s.to_string()),
+                label: flag("--from"),
+                line: flag("--line").and_then(|v| v.parse().ok()),
+                end_line: flag("--end").and_then(|v| v.parse().ok()),
+                file: flag("--file"),
+            };
+            match boards::plan_new(&doc.main, &req, &existing(), read) {
+                Err(m) => (format!("texdojo: {m}\n"), 1),
+                Ok((name, t)) => match write(&text::board_path(&name), &t) {
+                    Ok(()) => (
+                        format!(
+                            "made {} (board {name}); add \\snippet{{title}} variants, then texdojo board build {name}\n",
+                            text::board_path(&name)
+                        ),
+                        0,
+                    ),
+                    Err(e) => (format!("texdojo: {e:#}\n"), 1),
+                },
+            }
+        }
+        "build" => {
+            let Some(name) = positional.first() else {
+                return ("usage: texdojo board build <name>\n".into(), 1);
+            };
+            let saved = {
+                let _g = live.lock.lock().await;
+                save(state, s, Some("Board check")).await
+            };
+            let tip = match saved {
+                Ok((tip, _)) => tip,
+                Err(e) => {
+                    return (
+                        format!("texdojo: saving the working copy failed: {e:#}\n"),
+                        1,
+                    )
+                }
+            };
+            match boards::build_waiting(state, &doc, name, tip).await {
+                Err(m) => (format!("texdojo: {m}\n"), 1),
+                Ok((ok, output)) => {
+                    match (ok, boards::build::kept(state, &doc.id, name, Some(&tip.to_string()))) {
+                        (true, Some((b, _))) => (
+                            format!(
+                                "board {name} built from {}:\n{}the person sees the pages in the editor's board view\n",
+                                docs::short(&tip.to_string()),
+                                boards::summary(name, &b)
+                            ),
+                            0,
+                        ),
+                        _ => (
+                            format!(
+                                "board {name} did not build. End of the output:\n{}\n",
+                                boards::tail(&output, 30)
+                            ),
+                            1,
+                        ),
+                    }
+                }
+            }
+        }
+        "promote" => {
+            let (Some(name), Some(which)) = (positional.first(), positional.get(1)) else {
+                return (
+                    "usage: texdojo board promote <name> <snippet> [--force]\n".into(),
+                    1,
+                );
+            };
+            let force = args.iter().any(|a| a == "--force");
+            let Some(board) = read(&text::board_path(name)) else {
+                return (format!("texdojo: there is no board {name}\n"), 1);
+            };
+            match boards::plan_promote(name, &board, which, force, read) {
+                Err(boards::PromoteError::Bad(m)) | Err(boards::PromoteError::Drift(m)) => {
+                    (format!("texdojo: {m}\n"), 1)
+                }
+                Ok((changes, message)) => {
+                    for c in &changes {
+                        if let Err(e) = write(&c.path, &c.text) {
+                            return (format!("texdojo: {e:#}\n"), 1);
+                        }
+                    }
+                    (format!("{message}\n"), 0)
+                }
+            }
+        }
+        _ => (BOARD_HELP.to_string(), 0),
+    }
 }
 
 #[cfg(test)]

@@ -95,6 +95,10 @@ pub struct SnippetBuild {
     pub snippets: Vec<Snippet>,
     /// Errors outside any snippet (the preamble, the shared setup, texdojo.toml).
     pub errors: Vec<SnippetError>,
+    /// Things worth telling the reader that are not TeX errors (a board's linked figure
+    /// was not found, so it has no Current tile).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +119,112 @@ pub struct Snippet {
     #[serde(default)]
     pub offset: Option<[f64; 2]>,
     pub errors: Vec<SnippetError>,
+    /// A board's read-only "Current" tile: the linked figure as the document has it now
+    /// (its `line` is 0). Never in a snippet document.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub current: bool,
+}
+
+/// Where boards live in a document: `.snippets/<name>.tex`.
+pub const BOARDS_DIR: &str = ".snippets";
+
+/// A snippet board: a file of `\snippet{title}` variants inside a document, built with
+/// the document's own preamble: `GET /documents/{id}/boards`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Board {
+    /// Its name: the file name without `.tex`.
+    pub name: String,
+    /// `.snippets/<name>.tex`.
+    pub path: String,
+    /// What it was made from, when it was made from a figure, equation or lines.
+    pub link: Option<BoardLink>,
+    /// Its snippets' titles, in order.
+    pub snippets: Vec<String>,
+}
+
+/// The first line of a linked board: `% texdojo-board: file=main.tex label=fig:x env=figure line=70 hash=1a2b3c4d`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoardLink {
+    /// The file holding the figure.
+    pub file: String,
+    /// The figure's `\label`, when it has one: found again by it after edits move it.
+    pub label: Option<String>,
+    /// The environment (`figure`, `marginfigure`, `equation`, ...), or `lines` for a
+    /// plain range of lines.
+    pub env: String,
+    /// Its first line when the board was made, from 1: a hint when the label is missing.
+    pub line: u32,
+    /// For `lines`: its last line when the board was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    /// Hash of the figure's body when the board was made (or last promoted into it):
+    /// promoting refuses, unless forced, when the body changed since.
+    pub hash: String,
+    /// The snippet last promoted into the figure, by title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted: Option<String>,
+}
+
+/// `POST /documents/{id}/boards`: a new board, empty or seeded from a figure.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NewBoard {
+    /// File name without `.tex`: 1-40 of a-z, 0-9, `-`. Made from the figure's label or
+    /// the first free `board-N` when left out.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Seed from the figure or equation with this `\label`.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Or from the environment around this line of `file` (from 1)...
+    #[serde(default)]
+    pub line: Option<u32>,
+    /// ...or, with `end_line`, exactly these lines.
+    #[serde(default)]
+    pub end_line: Option<u32>,
+    /// The file `line` is in (default: the main file).
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
+/// `POST /documents/{id}/boards`'s answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BoardCreated {
+    pub board: Board,
+    /// The commit that added it; `None` with `dry_run`.
+    pub commit: Option<String>,
+    /// The board file's text.
+    pub text: String,
+}
+
+/// `POST /documents/{id}/boards/{name}/promote`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PromoteRequest {
+    /// The snippet: its title, or its number from 1.
+    pub snippet: String,
+    /// Replace the figure even though it changed since the board was made.
+    #[serde(default)]
+    pub force: bool,
+    /// Only work out the changes; commit nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What promoting changes: whole new texts of the files it touches.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PromoteResult {
+    /// `(path, new text)`: the figure's file (or the file its single `\input` loads),
+    /// and the board, whose link now records the promotion.
+    pub changes: Vec<FileText>,
+    /// The commit made; `None` with `dry_run`.
+    pub commit: Option<String>,
+    /// A line for people: what went where.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileText {
+    pub path: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -853,6 +963,14 @@ pub enum DocEvent {
         /// The commit built; not always main (agent turns build their session branch).
         commit: String,
         status: BuildStatus,
+    },
+    /// A snippet board of the document was built (by anyone: the editor, MCP, an agent).
+    Board {
+        /// The board's name (`.snippets/<name>.tex`).
+        name: String,
+        commit: String,
+        /// Whether a PDF came out (single snippets may still have errors).
+        ok: bool,
     },
     Keepalive,
 }

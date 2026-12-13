@@ -88,6 +88,30 @@ pub fn router(state: SharedState) -> Router {
         .route("/documents/{id}/pdf", get(pdf))
         .route("/documents/{id}/snippets", get(snippets_info))
         .route("/documents/{id}/snippets/pdf", get(snippets_pdf))
+        .route(
+            "/documents/{id}/boards",
+            get(crate::boards::routes::list).post(crate::boards::routes::create),
+        )
+        .route(
+            "/documents/{id}/boards/{name}",
+            delete(crate::boards::routes::remove),
+        )
+        .route(
+            "/documents/{id}/boards/{name}/build",
+            post(crate::boards::routes::start_build).get(crate::boards::routes::result),
+        )
+        .route(
+            "/documents/{id}/boards/{name}/pdf",
+            get(crate::boards::routes::pdf),
+        )
+        .route(
+            "/documents/{id}/boards/{name}/synctex",
+            get(crate::boards::routes::synctex),
+        )
+        .route(
+            "/documents/{id}/boards/{name}/promote",
+            post(crate::boards::routes::promote),
+        )
         .route("/documents/{id}/events", get(crate::events::follow))
         .route("/documents/{id}/output/{*path}", get(get_output))
         .route("/documents/{id}/exec", post(exec))
@@ -363,6 +387,7 @@ async fn delete_doc(
     }
     let _busy = state.try_busy(&d.id).ok_or_else(AppError::busy)?;
     crate::snippets::stop_spare(&state, &d.id).await;
+    crate::boards::build::stop_spare(&state, &d.id).await;
     let dir = state.cfg.doc_dir(&d.id);
     tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),

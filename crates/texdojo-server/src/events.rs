@@ -54,6 +54,17 @@ pub fn build_ended(
     ));
 }
 
+pub fn board_built(state: &SharedState, doc_id: &str, name: &str, commit: &str, ok: bool) {
+    let _ = state.doc_events.send((
+        doc_id.to_string(),
+        DocEvent::Board {
+            name: name.to_string(),
+            commit: commit.to_string(),
+            ok,
+        },
+    ));
+}
+
 async fn current_head(state: &SharedState, doc_id: &str) -> Option<String> {
     with_repo(state, doc_id, gitrepo::head)
         .await

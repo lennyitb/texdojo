@@ -34,7 +34,17 @@ under this connection's name and merged into the document's main line immediatel
 catches up with main, so the owner and other Claudes see your edits at once. Use compile to build with the \
 real build (the PDF the owner sees) and view_pdf to look at pages. Prefer edit_file for small changes. \
 Build output files (aux, log, pdf) are never committed. Extra packages go in texdojo.toml, then run \
-`texdojo deps apply` in the shell.";
+`texdojo deps apply` in the shell.\n\n\
+To try variants of a figure, chart or equation without touching the document, use a snippet board: \
+.snippets/<name>.tex, a file of \\snippet{title} variants built with the document's own preamble, \
+class and files, each as a small cropped page; the document's build ignores boards. Workflow: \
+new_board with the figure's label (its first variant, Original, is the figure as it is; leave it); \
+add each variant as its own \\snippet with a title that says what differs, one idea per variant; \
+compile with board (about 1 s warm) and fix any snippet that reports errors; look at every variant \
+with view_pdf (board, snippet) before reporting; report them by title in a line or two each. \
+Only promote_snippet when the owner asked you to pick or named a variant. Lines before the first \
+\\snippet are setup for every variant (\\usepackage works there). Don't edit the document while \
+working on variants, and don't delete boards you didn't make.";
 
 /// Routes outside the bearer-token middleware (they check auth themselves).
 pub fn public_routes() -> Router<SharedState> {

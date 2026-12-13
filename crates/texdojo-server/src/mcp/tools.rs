@@ -152,22 +152,51 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "compile",
             "title": "Compile",
-            "description": "Commits the working copy and compiles the document with the server's real build (the PDF the owner sees). Returns the result and the TeX errors; the full log is at /run/texdojo/build.log for shell.",
+            "description": "Commits the working copy and compiles the document with the server's real build (the PDF the owner sees). Returns the result and the TeX errors; the full log is at /run/texdojo/build.log for shell. With board, builds that snippet board instead (about 1 s warm, 6 s cold) and returns each snippet's page, size and errors; the document's own build is left alone.",
             "inputSchema": {"type": "object", "properties": {
-                "document": doc_prop()
+                "document": doc_prop(),
+                "board": {"type": "string", "description": "Build this snippet board (.snippets/<board>.tex) instead of the document."}
             }, "required": ["document"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
         json!({
             "name": "view_pdf",
             "title": "View a PDF page",
-            "description": "Renders a page of the document's latest built PDF as an image.",
+            "description": "Renders a page of the document's latest built PDF as an image. With board, renders one snippet of that board's latest build instead (snippet: its title or number; \"current\" for the Current tile).",
             "inputSchema": {"type": "object", "properties": {
                 "document": doc_prop(),
+                "board": {"type": "string", "description": "A snippet board's name, to look at its build instead of the document's."},
+                "snippet": {"type": "string", "description": "With board: the snippet's title or number from 1 (default 1), or current."},
                 "page": {"type": "integer", "description": "Page number, from 1 (default 1)."},
                 "dpi": {"type": "integer", "description": "Resolution, 50-200 (default 110)."}
             }, "required": ["document"]},
             "annotations": ro,
+        }),
+        json!({
+            "name": "new_board",
+            "title": "New snippet board",
+            "description": "Makes a snippet board: .snippets/<name>.tex, a file of \\snippet{title} variants that build with the document's own preamble, class and files, each as its own small cropped page. With label (or file and line), the board is linked to that figure, table or equation: its first variant, \"Original\", is a copy of the figure's body, the board builds at the figure's width with a read-only Current tile, and promote_snippet can put a variant back. Without them the board is empty. Committed and merged like any edit; returns the board's text.",
+            "inputSchema": {"type": "object", "properties": {
+                "document": doc_prop(),
+                "name": {"type": "string", "description": "Optional: 1-40 of a-z, 0-9, -. Made from the label when left out."},
+                "label": {"type": "string", "description": "The \\label of the figure, table or equation to vary, e.g. fig:sweep."},
+                "file": {"type": "string", "description": "With line: the file holding the figure (default: the main file)."},
+                "line": {"type": "integer", "description": "A line inside the figure (from 1), when it has no label."},
+                "end_line": {"type": "integer", "description": "With line: use exactly these lines instead of an environment."}
+            }, "required": ["document"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+        }),
+        json!({
+            "name": "promote_snippet",
+            "title": "Promote a snippet",
+            "description": "Puts a snippet of a linked board into its figure: replaces the figure's body (keeping its caption, label and placement; when the body is one \\input, the variant goes into that file) and records the promotion in the board. One commit, merged into main. Refuses when the figure was edited since the board was made, unless force. Only promote when the owner asked you to pick or named a variant.",
+            "inputSchema": {"type": "object", "properties": {
+                "document": doc_prop(),
+                "board": {"type": "string"},
+                "snippet": {"type": "string", "description": "Its title, or its number from 1."},
+                "force": {"type": "boolean", "description": "Replace the figure even though it changed since."}
+            }, "required": ["document", "board", "snippet"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "openWorldHint": false},
         }),
         json!({
             "name": "history",
@@ -226,6 +255,8 @@ pub async fn call(state: &SharedState, caller: &Caller, name: &str, args: &Value
         "shell" => shell(state, caller, args).await,
         "compile" => compile(state, caller, args).await,
         "view_pdf" => view_pdf(state, caller, args).await,
+        "new_board" => new_board(state, caller, args).await,
+        "promote_snippet" => promote_snippet(state, caller, args).await,
         "history" => history(state, caller, args).await,
         "diff" => diff(state, caller, args).await,
         _ => Err(AppError::new(StatusCode::BAD_REQUEST, "unknown tool")),
@@ -834,6 +865,9 @@ async fn shell(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<
 }
 
 async fn compile(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<ToolResult> {
+    if let Some(board) = arg(args, "board").filter(|b| !b.trim().is_empty()) {
+        return compile_board(state, caller, args, board.trim()).await;
+    }
     let w = work(state, caller, need(args, "document")?).await?;
     let note = finish(state, &w, "Build check").await?;
     let s = db::get_session(&state.db, &w.s.id)
@@ -877,6 +911,9 @@ fn pages_from_log(log: &str) -> Option<u32> {
 }
 
 async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<ToolResult> {
+    if let Some(board) = arg(args, "board").filter(|b| !b.trim().is_empty()) {
+        return view_board(state, caller, args, board.trim()).await;
+    }
     let key = need(args, "document")?;
     let doc = docs::load(state, caller, key).await?;
     let page = num(args, "page").unwrap_or(1).max(1);
@@ -917,31 +954,10 @@ async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResu
         }
     }
     let w = work(state, caller, key).await?;
-    // the PDF goes in on stdin to the container's tmpfs; the page comes back as PNG on stdout
-    let script = format!(
-        "cat > /tmp/texdojo-view.pdf || exit 1; if command -v pdftoppm >/dev/null; then pdftoppm -png -r {dpi} -f {page} -l {page} -singlefile /tmp/texdojo-view.pdf -; \
-         elif command -v gs >/dev/null; then gs -q -dSAFER -dBATCH -dNOPAUSE -sDEVICE=png16m -r{dpi} -dFirstPage={page} -dLastPage={page} -sOutputFile=- /tmp/texdojo-view.pdf; \
-         elif command -v mutool >/dev/null; then mutool draw -q -F png -r {dpi} -o - /tmp/texdojo-view.pdf {page}; \
-         else echo 'no PDF renderer (pdftoppm, gs or mutool) in this image; add poppler-utils under [apt] in texdojo.toml' >&2; exit 127; fi"
-    );
-    let (code, png, text, _) = exec(
-        state,
-        &w,
-        vec!["bash".into(), "-c".into(), script],
-        Some(pdf),
-        Duration::from_secs(60),
-        40 * 1024 * 1024,
-    )
-    .await?;
-    if code != 0 || !png.starts_with(b"\x89PNG") {
-        return Ok(ToolResult::error(format!(
-            "rendering page {page} failed (exit {code}): {}",
-            text.chars()
-                .filter(|c| !c.is_control() || *c == '\n')
-                .take(2000)
-                .collect::<String>()
-        )));
-    }
+    let png = match render(state, &w, pdf, page, dpi).await? {
+        Ok(p) => p,
+        Err(m) => return Ok(ToolResult::error(m)),
+    };
     let mut content = vec![json!({
         "type": "image",
         "data": base64::engine::general_purpose::STANDARD.encode(&png),
@@ -1026,6 +1042,300 @@ async fn diff(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<T
     }))
 }
 
+/// Renders `page` of `pdf` in the session's container: Ok(PNG) or Err(message).
+async fn render(
+    state: &SharedState,
+    w: &Work,
+    pdf: Vec<u8>,
+    page: i64,
+    dpi: i64,
+) -> Result<std::result::Result<Vec<u8>, String>> {
+    // the PDF goes in on stdin to the container's tmpfs; the page comes back as PNG on stdout
+    let script = format!(
+        "cat > /tmp/texdojo-view.pdf || exit 1; if command -v pdftoppm >/dev/null; then pdftoppm -png -r {dpi} -f {page} -l {page} -singlefile /tmp/texdojo-view.pdf -; \
+         elif command -v gs >/dev/null; then gs -q -dSAFER -dBATCH -dNOPAUSE -sDEVICE=png16m -r{dpi} -dFirstPage={page} -dLastPage={page} -sOutputFile=- /tmp/texdojo-view.pdf; \
+         elif command -v mutool >/dev/null; then mutool draw -q -F png -r {dpi} -o - /tmp/texdojo-view.pdf {page}; \
+         else echo 'no PDF renderer (pdftoppm, gs or mutool) in this image; add poppler-utils under [apt] in texdojo.toml' >&2; exit 127; fi"
+    );
+    let (code, png, text, _) = exec(
+        state,
+        w,
+        vec!["bash".into(), "-c".into(), script],
+        Some(pdf),
+        Duration::from_secs(60),
+        40 * 1024 * 1024,
+    )
+    .await?;
+    if code != 0 || !png.starts_with(b"\x89PNG") {
+        return Ok(Err(format!(
+            "rendering page {page} failed (exit {code}): {}",
+            text.chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(2000)
+                .collect::<String>()
+        )));
+    }
+    Ok(Ok(png))
+}
+
+// ---------------------------------------------------------------- snippet boards
+
+/// The commit an MCP call works on after `finish`: main, or the session's branch when
+/// it could not merge.
+async fn working_commit(state: &SharedState, w: &Work) -> Result<(Oid, bool)> {
+    let s = db::get_session(&state.db, &w.s.id)
+        .await?
+        .context("the session is gone")?;
+    let bref = sessions::branch_ref(&s.id);
+    with_repo(state, &w.doc.id, move |repo| -> Result<(Oid, bool)> {
+        let head = gitrepo::head(repo)?.context("no main line")?;
+        let tip = gitrepo::ref_tip(repo, &bref)?.unwrap_or(head);
+        if tip == head || gitrepo::is_ancestor(repo, tip, head)? {
+            Ok((head, true))
+        } else {
+            Ok((tip, false))
+        }
+    })
+    .await
+}
+
+/// The document's .tex files at `commit`.
+async fn tex_files(
+    state: &SharedState,
+    doc_id: &str,
+    commit: Oid,
+) -> Result<std::collections::HashMap<String, String>> {
+    with_repo(state, doc_id, move |repo| {
+        let mut m = std::collections::HashMap::new();
+        gitrepo::for_each_file(repo, commit, |p, data, _| {
+            if p.ends_with(".tex") && data.len() < 4 * 1024 * 1024 {
+                m.insert(p.to_string(), String::from_utf8_lossy(data).into_owned());
+            }
+            Ok(())
+        })?;
+        Ok(m)
+    })
+    .await
+}
+
+fn board_arg(args: &Value) -> ApiResult<String> {
+    let b = need(args, "board")?.trim().trim_end_matches(".tex");
+    let b = b.rsplit('/').next().unwrap_or(b).to_string();
+    if !crate::boards::text::valid_name(&b) {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            format!("{b:?} is not a board name"),
+        ));
+    }
+    Ok(b)
+}
+
+async fn compile_board(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+    _board: &str,
+) -> ApiResult<ToolResult> {
+    let name = board_arg(args)?;
+    let w = work(state, caller, need(args, "document")?).await?;
+    let note = finish(state, &w, "Board check").await?;
+    let (commit, on_main) = working_commit(state, &w).await?;
+    let mut out = format!("{note}\n");
+    match crate::boards::build_waiting(state, &w.doc, &name, commit).await {
+        Err(m) => {
+            return Ok(ToolResult::error(format!(
+                "{out}board {name} could not build: {m}"
+            )))
+        }
+        Ok((ok, output)) => {
+            let kept =
+                crate::boards::build::kept(state, &w.doc.id, &name, Some(&commit.to_string()));
+            match (ok, kept) {
+                (true, Some((b, _))) => {
+                    out.push_str(&format!(
+                        "board {name} built from {}:\n{}",
+                        docs::short(&commit.to_string()),
+                        crate::boards::summary(&name, &b)
+                    ));
+                    out.push_str("view_pdf with board and snippet shows each one.\n");
+                }
+                _ => {
+                    out.push_str(&format!(
+                        "board {name} did not build. End of the build output:\n{}\n",
+                        crate::boards::tail(&output, 30)
+                    ));
+                }
+            }
+        }
+    }
+    if !on_main {
+        out.push_str("(built your branch, which is not merged into main yet)\n");
+    }
+    Ok(ToolResult {
+        content: vec![json!({"type": "text", "text": clip(&out)})],
+        is_error: false,
+    })
+}
+
+async fn view_board(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+    _board: &str,
+) -> ApiResult<ToolResult> {
+    let name = board_arg(args)?;
+    let key = need(args, "document")?;
+    let doc = docs::load(state, caller, key).await?;
+    let dpi = num(args, "dpi").unwrap_or(150).clamp(50, 200);
+    let Some((built, path)) = crate::boards::build::kept(state, &doc.id, &name, None) else {
+        return Ok(ToolResult::error(format!(
+            "board {name} has no build yet; run compile with board first"
+        )));
+    };
+    let which = arg(args, "snippet").unwrap_or("1").trim().to_string();
+    let variants: Vec<&texdojo_api::Snippet> =
+        built.snippets.iter().filter(|s| !s.current).collect();
+    let pick = if which.eq_ignore_ascii_case("current") {
+        built.snippets.iter().find(|s| s.current)
+    } else {
+        variants
+            .iter()
+            .find(|s| s.title == which)
+            .or_else(|| {
+                variants
+                    .iter()
+                    .find(|s| s.title.eq_ignore_ascii_case(&which))
+            })
+            .or_else(|| {
+                which
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .and_then(|n| variants.get(n - 1))
+            })
+            .copied()
+    };
+    let Some(s) = pick else {
+        return Ok(ToolResult::error(format!(
+            "no snippet {which:?} in board {name}'s build:\n{}",
+            crate::boards::summary(&name, &built)
+        )));
+    };
+    let Some(page) = s.page else {
+        return Ok(ToolResult::error(format!(
+            "snippet {which:?} made no page; its errors:\n{}",
+            crate::boards::summary(&name, &built)
+        )));
+    };
+    let pdf = tokio::fs::read(&path).await.map_err(|_| {
+        AppError::new(
+            StatusCode::NOT_FOUND,
+            "the board's PDF is no longer kept; compile it again",
+        )
+    })?;
+    let w = work(state, caller, key).await?;
+    let png = match render(state, &w, pdf, page as i64, dpi).await? {
+        Ok(p) => p,
+        Err(m) => return Ok(ToolResult::error(m)),
+    };
+    let title = if s.current {
+        "Current".to_string()
+    } else if s.title.is_empty() {
+        format!("snippet on page {page}")
+    } else {
+        s.title.clone()
+    };
+    let mut text = format!(
+        "\"{title}\" from board {name}, built from {}.",
+        docs::short(&built.commit)
+    );
+    if !s.errors.is_empty() {
+        text.push_str(" It has errors:\n");
+        for e in &s.errors {
+            text.push_str(&format!("{}:{}: {}\n", e.file, e.line, e.message));
+        }
+    }
+    Ok(ToolResult {
+        content: vec![
+            json!({
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(&png),
+                "mimeType": "image/png",
+            }),
+            json!({"type": "text", "text": text}),
+        ],
+        is_error: false,
+    })
+}
+
+async fn new_board(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<ToolResult> {
+    let w = work(state, caller, need(args, "document")?).await?;
+    finish(state, &w, "Save before a new board").await?;
+    let (commit, _) = working_commit(state, &w).await?;
+    let files = tex_files(state, &w.doc.id, commit).await?;
+    let existing: Vec<String> = files
+        .keys()
+        .filter_map(|p| crate::boards::text::name_of_path(p).map(String::from))
+        .collect();
+    let req = texdojo_api::NewBoard {
+        name: arg(args, "name")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        label: arg(args, "label")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        line: num(args, "line").map(|n| n.max(1) as u32),
+        end_line: num(args, "end_line").map(|n| n.max(1) as u32),
+        file: arg(args, "file")
+            .map(work_path)
+            .transpose()?
+            .filter(|s| !s.is_empty()),
+    };
+    let (name, text) =
+        match crate::boards::plan_new(&w.doc.main, &req, &existing, |p| files.get(p).cloned()) {
+            Ok(x) => x,
+            Err(m) => return Ok(ToolResult::error(m)),
+        };
+    let path = crate::boards::text::board_path(&name);
+    put(state, &w, &path, text.as_bytes(), false).await?;
+    let note = finish(state, &w, &format!("New snippet board {name}")).await?;
+    Ok(ToolResult::text(format!(
+        "Made board {name} at {path}. {note}\nAdd variants as \\snippet{{title}} blocks (edit_file or write_file), then compile with board={name:?}.\n\n{text}"
+    )))
+}
+
+async fn promote_snippet(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ApiResult<ToolResult> {
+    let name = board_arg(args)?;
+    let which = need(args, "snippet")?.to_string();
+    let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let w = work(state, caller, need(args, "document")?).await?;
+    finish(state, &w, "Save before promoting").await?;
+    let (commit, _) = working_commit(state, &w).await?;
+    let files = tex_files(state, &w.doc.id, commit).await?;
+    let Some(board) = files.get(&crate::boards::text::board_path(&name)).cloned() else {
+        return Ok(ToolResult::error(format!("there is no board {name}")));
+    };
+    let (changes, message) = match crate::boards::plan_promote(&name, &board, &which, force, |p| {
+        files.get(p).cloned()
+    }) {
+        Ok(x) => x,
+        Err(crate::boards::PromoteError::Bad(m)) | Err(crate::boards::PromoteError::Drift(m)) => {
+            return Ok(ToolResult::error(m))
+        }
+    };
+    for c in &changes {
+        put(state, &w, &c.path, c.text.as_bytes(), false).await?;
+    }
+    let note = finish(state, &w, &message).await?;
+    Ok(ToolResult::text(format!(
+        "{message}. {note} Compile the document to see it in place."
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,6 +1375,6 @@ mod tests {
     fn tool_names() {
         assert!(exists("shell"));
         assert!(!exists("rm_rf"));
-        assert_eq!(definitions().len(), 11);
+        assert_eq!(definitions().len(), 13);
     }
 }

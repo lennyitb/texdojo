@@ -1350,7 +1350,11 @@ async fn drive(
     }
     // The session is free now: a turn that clashed with main gets its resolve run.
     state.agent_runs.remove(&h.id);
-    if h.next_resolve.load(Ordering::SeqCst) && status == RunStatus::Done {
+    // (A stop that came after the clashing turn ended doesn't count: the editor stops every
+    // run whose turn is over, to free its slot.)
+    if h.next_resolve.load(Ordering::SeqCst)
+        && !matches!(status, RunStatus::Failed | RunStatus::Limit)
+    {
         let attempt = h.resolve_tries.load(Ordering::SeqCst) + 1;
         let next = match get_row(&state.db, &h.id).await {
             Ok(Some(row)) => resolve_in_new_run(&state, &row, attempt).await,
@@ -1597,8 +1601,10 @@ pub(crate) async fn accept_turns(
                 h.stop_requested.load(Ordering::SeqCst) || h.limit_hit.lock().unwrap().is_some();
             if idle && !stopped {
                 if h.resolve_tries.load(Ordering::SeqCst) < MAX_RESOLVE_TRIES {
-                    h.next_resolve.store(true, Ordering::SeqCst);
-                    h.emit("resolve", json!({"status": "queued", "paths": paths}));
+                    // said once, though the run's last save checks the merge again
+                    if !h.next_resolve.swap(true, Ordering::SeqCst) {
+                        h.emit("resolve", json!({"status": "queued", "paths": paths}));
+                    }
                 } else {
                     h.emit("resolve", json!({"status": "gave_up", "paths": paths}));
                 }

@@ -1,35 +1,25 @@
 # TeX dojo
 
-Versioned LaTeX documents, compiled in throwaway Docker containers on your own server, from your editor, and safe to hand to AI agents.
+A LaTeX server for one person and their AI agents. It is one half of a pair: the other is the [TeX dojo editor](https://github.com/lennyitb/texdojo-editor).
 
-- **Sterile per document, shared install.** Every compile starts a fresh container from one compile image (full TeX Live plus your fonts and classes). Only the document's own workspace is mounted, so nothing leaks between documents, and the TeX install lives once, in read-only image layers.
-- **Feels local.** `texdojo build main.tex` uploads only changed files, streams the compile log, and drops the PDF, log and SyncTeX file next to your source. LaTeX Workshop in VS Code uses it as its build tool.
-- **Your fonts and classes.** Font files and class repos are baked into a locally built image with LuaLaTeX's font cache prebuilt, so compiles of documents like [lennylab](https://github.com/lennyitb/lennylab) reports skip the font scan.
-- **Every change is a version.** Each document is a git repository on the server: `texdojo log`, `diff`, `tag`, `restore`, `pull`, and PDFs kept for tagged versions and recent builds.
-- **A sandbox for agents.** Give an agent its own identity and an SSH line (`ssh -p 2222 report@your.host`). It works on its own branch in its own offline container; its work merges back when the main line hasn't moved, or waits for your review.
-- **Per-document packages.** A `texdojo.toml` adds Python, Debian or CTAN packages as a cached layer, fetched only through an allowlisting proxy. Shell escape needs your approval.
-- **Backed up.** Nightly restic snapshots to any backend (S3-compatible by default), monthly restore drills, and an optional git mirror.
-- **Locked down.** No network, read-only root, no capabilities, non-root, resource and time limits.
+![The way of the TeX dojo: server and editor as yin and yang](docs/img/yinyang.svg)
 
-## Pieces
+- **A free-range space for AI agents.** Every document gets its own offline, locked-down container with a full TeX Live, your fonts and classes, and its own packages from a `texdojo.toml`. An agent can run anything there and break nothing that matters. Reach it by SSH (`ssh -p 2222 report@your.host`), through the [MCP connector](docs/mcp.md) in claude.ai or Claude Code, or from the editor.
+- **A managed document library.** Each document is a git repository: every save is a version, with log, diff, tag and restore, and PDFs kept for tags and recent builds. Nightly restic backups go to any backend.
+- **An agent harness that forgives mistakes.** Claude runs server-side in the document's sandbox, one commit per turn. Turns merge into main when nothing clashes and can be undone one by one; when your edits and Claude's collide, it resolves the clash in your favor and shows you what it did.
 
-| Crate | What |
-|---|---|
-| `crates/texdojo-server` | The server (axum, SQLite, bollard, libgit2, russh): documents, builds, sessions, SSH gateway, backups. |
-| `crates/texdojo-cli` | The `texdojo` CLI used by you and by VS Code. |
-| `crates/texdojo-runner` | Runs one hardened container; also the `texdojo-spike` dev tool that compiles a local folder directly. |
-| `crates/texdojo-api` | Wire types shared by server and CLI. |
+The [homepage](https://lenny.zone/texdojo) says the same in fewer words. Borrow any idea you like.
 
 ## Quick start
 
-Server (any Linux host with Docker):
+On any Linux host with Docker:
 
 ```sh
-cp .env.example .env            # set TEXDOJO_TOKEN (and restic settings); put fonts in /srv/texdojo/fonts
+cp .env.example .env            # set TEXDOJO_TOKEN; put fonts in /srv/texdojo/fonts
 docker compose up -d --build    # HTTP on 127.0.0.1:8080 (put nginx in front), SSH on 2222
 ```
 
-Client:
+Then from your machine:
 
 ```sh
 texdojo login https://your.host/texdojo
@@ -37,19 +27,23 @@ texdojo new "My report" && cd my-report
 texdojo build                   # push, compile, download the PDF
 ```
 
+## Docs
+
 - [Self-hosting](docs/self-hosting.md): configuration, fonts, nginx, SSH, backups, security
-- [Agents](docs/agents.md): identities, SSH sessions, review, `texdojo.toml` packages, shell escape
-- [MCP](docs/mcp.md): use TeX dojo from claude.ai, Claude Desktop and Claude Code (a shell in each document's sandbox)
-- [VS Code](docs/vscode.md): installing the CLI and the LaTeX Workshop recipe
+- [Agents](docs/agents.md): identities, SSH sessions, review, packages, shell escape
+- [MCP](docs/mcp.md): use TeX dojo from claude.ai, Claude Desktop and Claude Code
+- [Snippet boards](docs/boards.md): try variants of a figure next to the document
+- [VS Code](docs/vscode.md): the CLI as a LaTeX Workshop recipe
 - [HTTP API](docs/api.md)
 
 ## Development
 
+The server is Rust (axum, SQLite, bollard, libgit2, russh) in `crates/texdojo-server`; the CLI is `crates/texdojo-cli`.
+
 ```sh
 cargo test
 TEXDOJO_TOKEN=dev-token-0123456789 TEXDOJO_DATA_DIR=./data cargo run -p texdojo-server
-TEXDOJO_URL=http://127.0.0.1:8080 TEXDOJO_TOKEN=dev-token-0123456789 cargo run -p texdojo-cli -- build examples/hello/main.tex
-cargo run -p texdojo-runner -- examples/hello     # compile directly in texlive/texlive, no server
+cargo run -p texdojo-runner -- examples/hello     # compile a folder directly, no server
 ```
 
 ## License

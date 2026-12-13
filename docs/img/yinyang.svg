@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 680" width="1000" height="680" role="img" aria-label="Yin-yang diagram: the TeX dojo server and the TeX dojo editor as two halves of one whole">
+  <title>The way of the TeX dojo: server and editor as yin and yang</title>
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="70%">
+      <stop offset="0" stop-color="#fff3c4"/>
+      <stop offset="0.55" stop-color="#ffb347"/>
+      <stop offset="1" stop-color="#c0392b"/>
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff7b0"/>
+      <stop offset="0.45" stop-color="#f5c518"/>
+      <stop offset="0.55" stop-color="#b8860b"/>
+      <stop offset="1" stop-color="#ffe066"/>
+    </linearGradient>
+    <radialGradient id="yin" cx="35%" cy="40%" r="75%">
+      <stop offset="0" stop-color="#4b2a7a"/>
+      <stop offset="1" stop-color="#0d0221"/>
+    </radialGradient>
+    <radialGradient id="yang" cx="65%" cy="35%" r="75%">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#d9f2ff"/>
+    </radialGradient>
+    <linearGradient id="scroll" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fffaf0"/>
+      <stop offset="1" stop-color="#f3dfb0"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="6" dy="8" stdDeviation="5" flood-color="#5a1000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="4" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <symbol id="sparkle" viewBox="-10 -10 20 20">
+      <path d="M0-10 L2-2 L10 0 L2 2 L0 10 L-2 2 L-10 0 L-2-2Z" fill="#fffbe0"/>
+    </symbol>
+  </defs>
+
+  <rect width="1000" height="680" fill="url(#bg)"/>
+  <g opacity="0.18" stroke="#fff" stroke-width="26">
+    <line x1="500" y1="340" x2="500" y2="-200"/><line x1="500" y1="340" x2="1100" y2="-100"/>
+    <line x1="500" y1="340" x2="1200" y2="340"/><line x1="500" y1="340" x2="1100" y2="800"/>
+    <line x1="500" y1="340" x2="500" y2="900"/><line x1="500" y1="340" x2="-100" y2="800"/>
+    <line x1="500" y1="340" x2="-200" y2="340"/><line x1="500" y1="340" x2="-100" y2="-100"/>
+  </g>
+
+  <text x="500" y="70" text-anchor="middle" font-family="Papyrus, 'Comic Sans MS', fantasy" font-size="46" font-weight="bold" fill="url(#gold)" stroke="#5a1000" stroke-width="2" filter="url(#shadow)">☯ The Way of the TeX dojo ☯</text>
+
+  <!-- the symbol -->
+  <g filter="url(#shadow)">
+    <circle cx="500" cy="340" r="232" fill="url(#gold)" stroke="#5a1000" stroke-width="3"/>
+    <circle cx="500" cy="340" r="226" fill="none" stroke="#fff7b0" stroke-width="2" stroke-dasharray="3 9"/>
+    <circle cx="500" cy="340" r="220" fill="url(#yang)"/>
+    <path d="M500,120 A220,220 0 0 0 500,560 A110,110 0 0 0 500,340 A110,110 0 0 1 500,120 Z" fill="url(#yin)"/>
+    <circle cx="500" cy="450" r="34" fill="url(#yang)" stroke="#f5c518" stroke-width="3"/>
+    <circle cx="500" cy="230" r="34" fill="url(#yin)" stroke="#f5c518" stroke-width="3"/>
+  </g>
+  <text x="500" y="456" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="17" fill="#0d0221">PDF</text>
+  <text x="500" y="236" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="17" fill="#fff">Claude</text>
+  <text x="382" y="350" text-anchor="middle" font-family="Papyrus, 'Comic Sans MS', fantasy" font-size="40" font-weight="bold" fill="#fff" filter="url(#glow)">SERVER</text>
+  <text x="620" y="350" text-anchor="middle" font-family="Papyrus, 'Comic Sans MS', fantasy" font-size="40" font-weight="bold" fill="#0d0221">EDITOR</text>
+
+  <!-- connectors -->
+  <g stroke="#5a1000" stroke-width="2.5" stroke-dasharray="7 6" fill="none">
+    <path d="M255,190 Q300,200 330,230"/>
+    <path d="M255,340 L285,340"/>
+    <path d="M255,490 Q300,480 330,450"/>
+    <path d="M745,250 Q700,250 670,270"/>
+    <path d="M745,430 Q700,430 670,410"/>
+  </g>
+
+  <!-- server scrolls -->
+  <g font-family="Papyrus, 'Comic Sans MS', fantasy" font-size="17" fill="#3a0a00" text-anchor="middle">
+    <g filter="url(#shadow)">
+      <rect x="15" y="150" width="240" height="80" rx="14" fill="url(#scroll)" stroke="#b8860b" stroke-width="3"/>
+      <rect x="15" y="300" width="240" height="80" rx="14" fill="url(#scroll)" stroke="#b8860b" stroke-width="3"/>
+      <rect x="15" y="450" width="240" height="80" rx="14" fill="url(#scroll)" stroke="#b8860b" stroke-width="3"/>
+      <rect x="745" y="210" width="240" height="80" rx="14" fill="url(#scroll)" stroke="#b8860b" stroke-width="3"/>
+      <rect x="745" y="390" width="240" height="80" rx="14" fill="url(#scroll)" stroke="#b8860b" stroke-width="3"/>
+    </g>
+    <text x="135" y="184">Free-range space for AI</text><text x="135" y="208">agents to do their best work</text>
+    <text x="135" y="334">Document library with</text><text x="135" y="358">versions and backups</text>
+    <text x="135" y="484">An agent harness that is</text><text x="135" y="508">kind to human error</text>
+    <text x="865" y="244">SyncTeX that actually</text><text x="865" y="268">works (94% exact lines)</text>
+    <text x="865" y="424">Tools made to work together,</text><text x="865" y="448">not cobbled together</text>
+  </g>
+
+  <text x="500" y="625" text-anchor="middle" font-family="Papyrus, 'Comic Sans MS', fantasy" font-size="21" font-weight="bold" fill="#3a0a00">Each half holds a seed of the other: the editor's Claude runs on the server,</text>
+  <text x="500" y="652" text-anchor="middle" font-family="Papyrus, 'Comic Sans MS', fantasy" font-size="21" font-weight="bold" fill="#3a0a00">and the server's PDFs come alive in the editor.</text>
+
+  <g>
+    <use href="#sparkle" x="740" y="105" width="34" height="34"/>
+    <use href="#sparkle" x="230" y="95" width="26" height="26"/>
+    <use href="#sparkle" x="700" y="540" width="28" height="28"/>
+    <use href="#sparkle" x="270" y="560" width="22" height="22"/>
+    <use href="#sparkle" x="905" y="130" width="20" height="20"/>
+    <use href="#sparkle" x="60" y="590" width="24" height="24"/>
+  </g>
+</svg>

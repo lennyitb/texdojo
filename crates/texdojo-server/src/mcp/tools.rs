@@ -1297,6 +1297,7 @@ async fn new_board(state: &SharedState, caller: &Caller, args: &Value) -> ApiRes
             .map(work_path)
             .transpose()?
             .filter(|s| !s.is_empty()),
+        empty: false,
     };
     let (name, text) =
         match crate::boards::plan_new(&w.doc.main, &req, &existing, |p| files.get(p).cloned()) {

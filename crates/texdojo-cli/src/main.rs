@@ -2376,6 +2376,7 @@ async fn board(c: &Client, cmd: &BoardCmd) -> Result<ExitCode> {
                         line: *line,
                         end_line: *end,
                         file: file.clone(),
+                        empty: false,
                     },
                 )
                 .await?;

@@ -49,6 +49,9 @@ pub fn plan_new(
         (None, None, _) => None,
     };
     let (text_out, suggested) = match seed {
+        None if req.empty => {
+            return Err("an empty (Edit in place) board needs a figure: give label or line".into())
+        }
         None => (text::new_board_text(None), "board".to_string()),
         Some(seed) => {
             let file = req.file.clone().unwrap_or_else(|| main.to_string());
@@ -73,7 +76,15 @@ pub fn plan_new(
                         .map(|f| text::slugify(f.trim_end_matches(".tex")))
                 })
                 .unwrap_or_else(|| text::slugify(&r.env));
-            (text::new_board_text(Some((&link, &body))), suggested)
+            if req.empty {
+                let base: String = suggested.chars().take(35).collect();
+                (
+                    text::live_board_text(&link),
+                    format!("{}-live", base.trim_end_matches('-')),
+                )
+            } else {
+                (text::new_board_text(Some((&link, &body))), suggested)
+            }
         }
     };
     let name = match &req.name {
@@ -330,6 +341,27 @@ mod tests {
             Err(PromoteError::Drift(_))
         ));
         assert!(plan_promote(&name, &changes[1].text, "1", true, read3).is_ok());
+    }
+
+    #[test]
+    fn empty_live_board() {
+        let f = files();
+        let read = |p: &str| f.get(p).cloned();
+        let req = NewBoard {
+            label: Some("fig:a".into()),
+            empty: true,
+            ..Default::default()
+        };
+        let (name, board) = plan_new("main.tex", &req, &[], read).unwrap();
+        assert_eq!(name, "a-live");
+        assert!(text::variants(&board).is_empty());
+        let l = text::parse_link(&board).unwrap();
+        assert_eq!(l.label.as_deref(), Some("fig:a"));
+        let req = NewBoard {
+            empty: true,
+            ..Default::default()
+        };
+        assert!(plan_new("main.tex", &req, &[], read).is_err());
     }
 
     #[test]

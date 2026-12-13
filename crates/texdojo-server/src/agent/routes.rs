@@ -329,6 +329,18 @@ pub async fn run_accept(
     Ok(Json(runs::to_api(&state, &r).await?))
 }
 
+pub async fn run_title(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(rid): Path<String>,
+    Json(t): Json<texdojo_api::RunTitle>,
+) -> ApiResult<Json<AgentRun>> {
+    let r = load_run(&state, &c, &rid).await?;
+    runs::set_title(&state, &r, &t.title).await?;
+    let r = runs::get_row(&state.db, &rid).await?.unwrap_or(r);
+    Ok(Json(runs::to_api(&state, &r).await?))
+}
+
 pub async fn run_turns(
     State(state): State<SharedState>,
     Extension(c): Extension<Caller>,

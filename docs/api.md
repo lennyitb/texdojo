@@ -18,7 +18,7 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | GET | `/documents/{id}/files?rev=` | `{"commit", "files": {"path": "<git blob id>"}}` |
 | PUT | `/documents/{id}/files` | **owner.** Sync: a gzipped tarball whose first entry is `.texdojo/sync.json` = `{"base", "delete": [...], "message"?, "autosave"?, "merge"?}`, then the changed files. Makes one commit → `{"written", "deleted", "commit", "committed", "merged", "rolled"}`. `409` if `base` isn't the current head (pull first), unless `merge` is set: then the upload is three-way merged with the head and only a same-line clash answers `409` (see [Autosave](#autosave)) |
 | GET | `/documents/{id}/archive?rev=` | The files of a version as `.tar.gz` |
-| GET | `/documents/{id}/versions?limit=&author=&rev=` | History: `[{"commit", "parents", "author", "agent", "session", "message", "time", "tags", "build"}]` |
+| GET | `/documents/{id}/versions?limit=&author=&rev=` | History: `[{"commit", "parents", "author", "agent", "session", "message", "time", "tags", "build", "has_pdf", "boards_only"}]`. `boards_only`: every file the commit changed is a snippet board (`.snippets/`) |
 | GET | `/documents/{id}/diff?from=&to=` | Unified diff (text) |
 | POST | `/documents/{id}/tags` | **owner.** `{"name", "rev"?}` |
 | POST | `/documents/{id}/restore` | **owner.** `{"rev"}`: new commit with that version's files |
@@ -43,7 +43,7 @@ The editor saves on its own a second or two after you pause. Each of those saves
 | GET | `/documents/{id}/snippets?rev=` | A snippet document's build of a version: `{"commit", "snippets": [{"line", "end_line", "title", "page", "bbox", "offset", "errors"}], "errors"}` |
 | GET | `/documents/{id}/snippets/pdf?rev=&page=` | The snippet build's cropped PDF, or with `page` only that snippet's page, named after its title |
 | GET | `/documents/{id}/boards?rev=` | Snippet boards (`.snippets/<name>.tex`): name, path, link, snippet titles. See [boards.md](boards.md) |
-| POST | `/documents/{id}/boards?dry_run=` | **owner** (unless `dry_run`). New board, empty or from a figure: `{"name"?, "label"?, "line"?, "end_line"?, "file"?}` |
+| POST | `/documents/{id}/boards?dry_run=` | **owner** (unless `dry_run`). New board, empty or from a figure: `{"name"?, "label"?, "line"?, "end_line"?, "file"?, "empty"?}`. With `empty` and a figure, the board has no variants and builds only the Current tile (the editor's Edit in place); it is named `<figure>-live` |
 | DELETE | `/documents/{id}/boards/{name}` | **owner.** Delete a board |
 | POST | `/documents/{id}/boards/{name}/build?rev=` | Build a board with the document's preamble; ndjson events |
 | GET | `/documents/{id}/boards/{name}/build?rev=` | A board's kept build (snippets as above, plus `current` and `notes`) |
@@ -105,11 +105,12 @@ Builds of one document run one at a time (`409` while busy). While the compile i
 
 | POST | `/documents/{id}/agent/runs` | **owner.** Start a Claude run: `{"prompt", "model"?, "effort"?, "accept"?, "session"?, "limits"?: {"turns", "minutes", "tokens", "usd"}}` → 201 with the run. `session` is an open agent session id, `"new"` for a fresh one (one chat = one session), or left out to reuse the agent's session. `effort` is `low`, `medium`, `high`, `xhigh` or `max` (default: `TEXDOJO_AGENT_EFFORT`, else the model's own). `accept` is `"auto"` (default: each turn merges into main) or `"manual"` (turns stay on the session branch). Limits can only be lowered below the server's. Runs beyond `TEXDOJO_AGENT_MAX_RUNS` start as `queued` |
 | GET | `/agent/runs?document=&status=&limit=` | Runs you can see, newest first. `status` takes a comma list |
-| GET | `/agent/runs/{rid}` | One run: `{"id", "document", "slug", "session", "requested_by", "agent", "model", "effort", "accept", "status", "prompt", "turns", "limits", "usage", "error", "started_at", "ended_at", "last_seq"}` |
+| GET | `/agent/runs/{rid}` | One run: `{"id", "document", "slug", "session", "requested_by", "agent", "model", "effort", "accept", "status", "prompt", "title", "turns", "limits", "usage", "error", "started_at", "ended_at", "last_seq"}` |
 | GET | `/agent/runs/{rid}/events?after=<seq>` | The run's events from after `seq` (or `Last-Event-ID`), then live until `done`. ndjson, or SSE with `Accept: text/event-stream` |
 | POST | `/agent/runs/{rid}/messages` | `{"text"}`: steer. Joins the current turn if Claude is working → 202 `{"queued"}` |
 | POST | `/agent/runs/{rid}/interrupt` | End the current turn; the run stays open for the next message |
 | POST | `/agent/runs/{rid}/model` | `{"model"?, "effort"?}`: switch model or effort from the next request on |
+| POST | `/agent/runs/{rid}/title` | `{"title"}`: renames the run's chat (every run of its session). `title` is otherwise set by Claude Haiku after the chat's first reply (`TEXDOJO_AI_TITLES`, on by default), and null until then |
 | POST | `/agent/runs/{rid}/accept` | **owner.** `{"mode": "auto"\|"manual"}`. Switching to `auto` merges the turns waiting on the branch; if they clash with main, a resolve run starts in the chat |
 | GET | `/agent/runs/{rid}/turns` | The run's turns: `[{"turn", "commit", "status": "branch"\|"merged"\|"conflict"\|"reverted", "main_commit", "at", "kind": "turn"\|"resolve", "resolves_main", "resolves_tip", "paths", "reviewed"}]` |
 | POST | `/agent/runs/{rid}/turns/{n}/revert` | **owner.** Undo a merged turn on main as a new commit (`409` when later changes touch the same lines). An idle chat follows main. Undoing a resolve turn puts back the owner's text and drops the clashing change it carried in |
@@ -132,6 +133,7 @@ Run events carry a sequence number, `{"seq", "type", ...}`:
 | `revert` | `{"turn", "main"}`: a turn was undone on main |
 | `resolve` | A turn clashed with the owner's edits. On the clashing run: `{"status": "queued", "paths"}`, then, as it ends, `{"status": "started", "run", "attempt"}` naming the resolve run that took over. On the resolve run: `{"status": "started", "paths", "attempt", "main", "tip"}` first (its prompt is TeX dojo's, not a person's), then `{"status": "merged", "main", "turns"}` or `{"status": "failed", "paths", "message"}` (markers left). `{"status": "gave_up", "paths"}`: after two tries the turn waits for review. `{"status": "error", "message"}` |
 | `build` | `{"status": "started"\|"ok"\|"failed"\|"timeout"\|"error"\|"skipped", "build_id", "commit", ...}` |
+| `title` | `{"title"}`: the chat got a title (suggested after its first reply, or renamed) |
 | `usage` | Usage so far |
 | `limit` | `{"limit": "turns"\|"minutes"\|"tokens"\|"dollars"}` |
 | `accepted`, `rejected`, `interrupted`, `model` | Acknowledgements from the harness |

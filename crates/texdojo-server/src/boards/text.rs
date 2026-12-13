@@ -567,6 +567,20 @@ pub fn link_for(file: &str, region: &Region, body_text: &str) -> BoardLink {
 }
 
 /// A new board's text. `seed` = (link, first variant's body).
+/// A board with no variants: it builds only the Current tile, the linked figure as the
+/// document has it. The editor's Edit in place uses one to preview a figure in about a second.
+pub fn live_board_text(link: &BoardLink) -> String {
+    let what = link
+        .label
+        .clone()
+        .unwrap_or_else(|| format!("the {} at line {} of {}", link.env, link.line, link.file));
+    format!(
+        "{}% Edit in place: this board has no variants. It builds {what} as the document has it,\n\
+         % in about a second, while you edit the figure in the document itself.\n",
+        link_lines(link)
+    )
+}
+
 pub fn new_board_text(seed: Option<(&BoardLink, &str)>) -> String {
     match seed {
         Some((link, body)) => {

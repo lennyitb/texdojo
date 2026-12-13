@@ -184,6 +184,10 @@ pub struct NewBoard {
     /// The file `line` is in (default: the main file).
     #[serde(default)]
     pub file: Option<String>,
+    /// A board with no variants, only the link: it builds just the Current tile, the
+    /// figure as the document has it (the editor's Edit in place). Named `<figure>-live`.
+    #[serde(default)]
+    pub empty: bool,
 }
 
 /// `POST /documents/{id}/boards`'s answer.
@@ -412,6 +416,10 @@ pub struct Version {
     pub tags: Vec<String>,
     pub build: Option<BuildStatus>,
     pub has_pdf: bool,
+    /// Every file the commit changed is a snippet board (`.snippets/`): the editor's
+    /// history folds runs of these into one row.
+    #[serde(default)]
+    pub boards_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,6 +775,12 @@ impl AcceptMode {
     }
 }
 
+/// `POST /agent/runs/{rid}/title`: renames the run's chat (every run in its session).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunTitle {
+    pub title: String,
+}
+
 /// `POST /agent/runs/{rid}/accept`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunAccept {
@@ -925,6 +939,10 @@ pub struct AgentRun {
     pub accept: AcceptMode,
     pub status: RunStatus,
     pub prompt: String,
+    /// The chat's title: Claude's suggestion after the first reply, or the one the person
+    /// gave it. None until then (show the prompt's first line).
+    #[serde(default)]
+    pub title: Option<String>,
     pub turns: u32,
     pub limits: RunLimits,
     pub usage: RunUsage,

@@ -73,6 +73,8 @@ pub struct RunRow {
     pub effort: Option<String>,
     #[sqlx(default)]
     pub accept: String,
+    #[sqlx(default)]
+    pub title: Option<String>,
 }
 
 pub async fn get_row(pool: &sqlx::SqlitePool, id: &str) -> Result<Option<RunRow>> {
@@ -321,6 +323,8 @@ pub struct RunHandle {
     last_turn_tip: Mutex<Option<String>>,
     finishing: AtomicBool,
     last_message: Mutex<String>,
+    /// Claude's text in the turn so far (capped), for the chat title after the first reply.
+    reply: Mutex<String>,
     pub grant: Arc<Grant>,
     /// The clash the current turn is resolving, if it is a resolve turn.
     resolving: Mutex<Option<Resolving>>,
@@ -765,6 +769,7 @@ async fn start_inner(
         ended_at: None,
         effort: effort.clone(),
         accept: accept.as_str().into(),
+        title: None,
     };
     sqlx::query(
         "INSERT INTO agent_runs (id, document_id, session_id, requested_by, identity_id, model, status,
@@ -785,6 +790,15 @@ async fn start_inner(
     .bind(&row.accept)
     .execute(&state.db)
     .await?;
+    // a new run in a chat that has a title keeps it
+    let _ = sqlx::query(
+        "UPDATE agent_runs SET title = (SELECT title FROM agent_runs WHERE session_id = ? AND title IS NOT NULL
+           ORDER BY started_at LIMIT 1) WHERE id = ?",
+    )
+    .bind(&row.session_id)
+    .bind(&row.id)
+    .execute(&state.db)
+    .await;
 
     let (token, grant) = state.agent_grants.issue(Grant {
         run_id: rid.clone(),
@@ -846,6 +860,7 @@ async fn start_inner(
         last_turn_tip: Mutex::new(start_tip),
         finishing: AtomicBool::new(false),
         last_message: Mutex::new(String::new()),
+        reply: Mutex::new(String::new()),
         grant,
         resolving: Mutex::new(None),
         resolve_tries: AtomicU8::new(resolving.as_ref().map_or(0, |r| r.attempt)),
@@ -1415,7 +1430,73 @@ async fn on_sdk(ctx: &Drive, msg: &Value) {
             .await;
         }
     }
+    if msg["type"] == "assistant" {
+        if let Some(blocks) = msg["message"]["content"].as_array() {
+            let mut r = h.reply.lock().unwrap();
+            for b in blocks {
+                if b["type"] == "text" && r.len() < 2000 {
+                    r.push_str(b["text"].as_str().unwrap_or(""));
+                    r.push('\n');
+                }
+            }
+        }
+    }
     h.emit("sdk", json!({"message": msg}));
+}
+
+/// After a chat's first reply: asks Claude for a short title in the background, stores it on
+/// the chat's runs and tells followers. Does nothing when the chat has a title already.
+fn title_chat(ctx: &Drive) {
+    let reply = std::mem::take(&mut *ctx.handle.reply.lock().unwrap());
+    let state = ctx.state.clone();
+    let handle = ctx.handle.clone();
+    let requester = ctx.requester.clone();
+    tokio::spawn(async move {
+        let has: Option<(Option<String>, String)> = sqlx::query_as(
+            "SELECT (SELECT title FROM agent_runs WHERE session_id = r.session_id AND title IS NOT NULL LIMIT 1),
+                    (SELECT prompt FROM agent_runs WHERE session_id = r.session_id ORDER BY started_at LIMIT 1)
+             FROM agent_runs r WHERE r.id = ?",
+        )
+        .bind(&handle.id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        let Some((None, prompt)) = has else { return };
+        let Some(title) = super::naming::suggest_title(&state, &requester, &prompt, &reply).await
+        else {
+            return;
+        };
+        let r =
+            sqlx::query("UPDATE agent_runs SET title = ? WHERE session_id = ? AND title IS NULL")
+                .bind(&title)
+                .bind(&handle.session_id)
+                .execute(&state.db)
+                .await;
+        if r.is_ok() {
+            handle.emit("title", json!({"title": title}));
+        }
+    });
+}
+
+/// Renames a chat: every run in the run's session.
+pub async fn set_title(state: &SharedState, r: &RunRow, title: &str) -> ApiResult<String> {
+    let t = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.is_empty() || t.chars().count() > 120 {
+        return Err(AppError::new(
+            StatusCode::BAD_REQUEST,
+            "a chat title is 1-120 characters",
+        ));
+    }
+    sqlx::query("UPDATE agent_runs SET title = ? WHERE session_id = ?")
+        .bind(&t)
+        .bind(&r.session_id)
+        .execute(&state.db)
+        .await?;
+    if let Some(h) = state.agent_runs.get(&r.id) {
+        h.emit("title", json!({"title": t}));
+    }
+    Ok(t)
 }
 
 /// Handles one agentd event; true once agentd has exited.
@@ -1439,6 +1520,7 @@ async fn on_agentd(ctx: &Drive, a: &Value) -> bool {
             );
             let last = h.last_message.lock().unwrap().clone();
             commit_turn(ctx, &format!("Claude: {}", first_line(&last, 60)), h.idle()).await;
+            title_chat(ctx);
             let spent = *h.grant.spent.lock().unwrap();
             h.emit(
                 "usage",
@@ -1883,6 +1965,7 @@ pub async fn to_api(state: &SharedState, r: &RunRow) -> Result<AgentRun> {
         accept: AcceptMode::parse(&r.accept),
         status: RunStatus::parse(&r.status),
         prompt: r.prompt.clone(),
+        title: r.title.clone(),
         turns: r.turns as u32,
         limits: serde_json::from_str(&r.limits).unwrap_or_default(),
         usage: usage_of(&state.db, &r.id).await?,

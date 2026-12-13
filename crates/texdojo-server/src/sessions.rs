@@ -1605,6 +1605,7 @@ async fn board_command(
                 line: flag("--line").and_then(|v| v.parse().ok()),
                 end_line: flag("--end").and_then(|v| v.parse().ok()),
                 file: flag("--file"),
+                empty: false,
             };
             match boards::plan_new(&doc.main, &req, &existing(), read) {
                 Err(m) => (format!("texdojo: {m}\n"), 1),

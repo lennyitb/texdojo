@@ -125,6 +125,9 @@ pub struct AgentConfig {
     /// Ask Claude for a short path name when a document is created without one
     /// (TEXDOJO_AI_SLUGS, on by default; needs a stored credential).
     pub ai_slugs: bool,
+    /// Ask Claude for a short title after a chat's first reply (TEXDOJO_AI_TITLES, on by
+    /// default; needs a stored credential).
+    pub ai_titles: bool,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -146,6 +149,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("max_runs", &self.max_runs)
             .field("web_search", &self.web_search)
             .field("ai_slugs", &self.ai_slugs)
+            .field("ai_titles", &self.ai_titles)
             .finish()
     }
 }
@@ -199,6 +203,7 @@ impl AgentConfig {
             max_runs: num("TEXDOJO_AGENT_MAX_RUNS", 2)?,
             web_search: on("TEXDOJO_AGENT_WEB_SEARCH", true),
             ai_slugs: on("TEXDOJO_AI_SLUGS", true),
+            ai_titles: on("TEXDOJO_AI_TITLES", true),
         })
     }
 }

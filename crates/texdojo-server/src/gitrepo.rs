@@ -438,6 +438,29 @@ pub fn log(repo: &Repository, from: Oid, limit: usize) -> Result<Vec<CommitInfo>
     Ok(out)
 }
 
+/// Whether every path `commit` changed (against its first parent) is under `prefix`.
+/// False for a root commit or one that changed nothing.
+pub fn only_under(repo: &Repository, commit: Oid, prefix: &str) -> Result<bool> {
+    let c = repo.find_commit(commit)?;
+    let Ok(parent) = c.parent(0) else {
+        return Ok(false);
+    };
+    let diff = repo.diff_tree_to_tree(Some(&parent.tree()?), Some(&c.tree()?), None)?;
+    let mut any = false;
+    for d in diff.deltas() {
+        for f in [d.old_file().path(), d.new_file().path()]
+            .into_iter()
+            .flatten()
+        {
+            if !f.to_string_lossy().starts_with(prefix) {
+                return Ok(false);
+            }
+            any = true;
+        }
+    }
+    Ok(any)
+}
+
 /// Tag names by the commit they point at.
 pub fn tags(repo: &Repository) -> Result<HashMap<Oid, Vec<String>>> {
     let mut out: HashMap<Oid, Vec<String>> = HashMap::new();
@@ -705,6 +728,27 @@ mod tests {
             data: data.as_bytes().to_vec(),
             executable: false,
         }
+    }
+
+    #[test]
+    fn only_under_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init(&dir.path().join("repo.git")).unwrap();
+        let t1 = apply_changes(&repo, None, &[file("main.tex", "a\n")], &[]).unwrap();
+        let c1 = commit(&repo, MAIN, None, &[], t1, &me(), "first").unwrap();
+        assert!(!only_under(&repo, c1, ".snippets/").unwrap());
+        let t2 = apply_changes(&repo, Some(c1), &[file(".snippets/a.tex", "x\n")], &[]).unwrap();
+        let c2 = commit(&repo, MAIN, Some(c1), &[c1], t2, &me(), "board").unwrap();
+        assert!(only_under(&repo, c2, ".snippets/").unwrap());
+        let t3 = apply_changes(
+            &repo,
+            Some(c2),
+            &[file(".snippets/a.tex", "y\n"), file("main.tex", "b\n")],
+            &[],
+        )
+        .unwrap();
+        let c3 = commit(&repo, MAIN, Some(c2), &[c2], t3, &me(), "both").unwrap();
+        assert!(!only_under(&repo, c3, ".snippets/").unwrap());
     }
 
     #[test]

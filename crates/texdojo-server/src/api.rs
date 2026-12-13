@@ -183,6 +183,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/agent/runs/{rid}/stop", post(agent::routes::run_stop))
         .route("/agent/runs/{rid}/model", post(agent::routes::run_model))
         .route("/agent/runs/{rid}/accept", post(agent::routes::run_accept))
+        .route("/agent/runs/{rid}/title", post(agent::routes::run_title))
         .route("/agent/runs/{rid}/turns", get(agent::routes::run_turns))
         .route(
             "/agent/runs/{rid}/turns/{turn}/revert",
@@ -485,17 +486,28 @@ pub(crate) async fn versions(
     let d = docs::load(&state, &c, &id).await?;
     let limit = q.limit.unwrap_or(50).clamp(1, 1000);
     let author = q.author.clone();
-    let (log, tags) = with_repo(&state, &d.id, move |repo| {
+    let (log, tags, boards) = with_repo(&state, &d.id, move |repo| {
         let from = match q.rev {
             Some(r) => Some(gitrepo::resolve(repo, &r)?),
             None => gitrepo::head(repo)?,
         };
         let Some(from) = from else {
-            return Ok((vec![], Default::default()));
+            return Ok((vec![], Default::default(), Default::default()));
         };
         // Walk further when filtering, so the filter still finds up to `limit` matches.
         let walk = if author.is_some() { limit * 20 } else { limit };
-        Ok((gitrepo::log(repo, from, walk)?, gitrepo::tags(repo)?))
+        let log = gitrepo::log(repo, from, walk)?;
+        let boards: std::collections::HashSet<String> = log
+            .iter()
+            .filter(|ci| {
+                git2::Oid::from_str(&ci.id)
+                    .ok()
+                    .and_then(|o| gitrepo::only_under(repo, o, ".snippets/").ok())
+                    .unwrap_or(false)
+            })
+            .map(|ci| ci.id.clone())
+            .collect();
+        Ok((log, gitrepo::tags(repo)?, boards))
     })
     .await
     .map_err(|e| bad(format!("{e:#}")))?;
@@ -529,6 +541,7 @@ pub(crate) async fn versions(
             has_pdf: builds
                 .iter()
                 .any(|b| b.commit_sha == ci.id && b.pdf_path.is_some()),
+            boards_only: boards.contains(&ci.id),
         });
         if out.len() >= limit {
             break;

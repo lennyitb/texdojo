@@ -661,8 +661,7 @@ pub fn files_from_tar(tar: &[u8], main_stem: &str) -> Result<WorkFiles> {
 /// The tree a save commits: the work files, plus every file at `tip` the read hides.
 pub fn save_tree(repo: &git2::Repository, tip: Oid, work: &WorkFiles) -> Result<Oid> {
     let mut files: Vec<NewFile> = work.files.clone();
-    let seen: std::collections::HashSet<String> =
-        files.iter().map(|f| f.path.clone()).collect();
+    let seen: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
     let tree = repo.find_commit(tip)?.tree()?;
     let mut kept: Vec<(String, Oid, bool)> = Vec::new();
     tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
@@ -1812,7 +1811,14 @@ mod tests {
         .unwrap();
         let sig = git2::Signature::now("t", "t@example.com").unwrap();
         let tip = repo
-            .commit(None, &sig, &sig, "base", &repo.find_tree(tree).unwrap(), &[])
+            .commit(
+                None,
+                &sig,
+                &sig,
+                "base",
+                &repo.find_tree(tree).unwrap(),
+                &[],
+            )
             .unwrap();
         // the session edited main.tex, deleted gone.tex and the old board, made a new one
         let t = tar_of(&[
@@ -1832,7 +1838,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            [".gitignore", ".snippets/new.tex", ".texdojo/comments.json", "main.tex", "notes.txt"]
+            [
+                ".gitignore",
+                ".snippets/new.tex",
+                ".texdojo/comments.json",
+                "main.tex",
+                "notes.txt"
+            ]
         );
     }
 

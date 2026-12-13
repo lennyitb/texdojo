@@ -88,6 +88,7 @@ fn file_mode(executable: bool) -> FileMode {
 }
 
 /// A file to write into a tree.
+#[derive(Clone)]
 pub struct NewFile {
     pub path: String,
     pub data: Vec<u8>,

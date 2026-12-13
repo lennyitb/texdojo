@@ -550,7 +550,7 @@ pub async fn load(state: &SharedState, caller: &Caller, sid: &str) -> ApiResult<
 }
 
 /// The working copy's files, read from the container as a tar.
-async fn read_work(state: &SharedState, s: &SessionRow, main: &str) -> Result<Vec<NewFile>> {
+async fn read_work(state: &SharedState, s: &SessionRow, main: &str) -> Result<WorkFiles> {
     let container = s
         .container_id
         .clone()
@@ -561,9 +561,36 @@ async fn read_work(state: &SharedState, s: &SessionRow, main: &str) -> Result<Ve
     tokio::task::spawn_blocking(move || files_from_tar(&tar, &stem)).await?
 }
 
+/// A read of `/work`: the files a save commits, and the rule for paths it never reads.
+pub struct WorkFiles {
+    pub files: Vec<NewFile>,
+    stem: String,
+    ignore: ignore::gitignore::Gitignore,
+}
+
+impl WorkFiles {
+    /// True for a path the read can never hold (hidden files other than boards,
+    /// `.gitignore`, build output, ignored paths). A save keeps such files from the
+    /// branch as they are, so a session can't delete what it can't see.
+    pub fn hides(&self, rel: &str) -> bool {
+        if crate::boards::text::name_of_path(rel).is_some() {
+            return false;
+        }
+        rel == ".gitignore"
+            || rel == ".texdojoignore"
+            || always_ignored(rel)
+            || texdojo_api::is_build_artifact(rel, &self.stem)
+            || self
+                .ignore
+                .matched_path_or_any_parents(std::path::Path::new("/work").join(rel), false)
+                .is_ignore()
+    }
+}
+
 /// Source files from a tar of `/work` (entries are prefixed with `work/`). Skips hidden
-/// files, build output, ignored paths and anything that is not a regular file.
-pub fn files_from_tar(tar: &[u8], main_stem: &str) -> Result<Vec<NewFile>> {
+/// files (but not snippet boards), build output, ignored paths and anything that is
+/// not a regular file.
+pub fn files_from_tar(tar: &[u8], main_stem: &str) -> Result<WorkFiles> {
     let mut archive = tar::Archive::new(tar);
     let mut raw: Vec<(String, Vec<u8>, bool)> = Vec::new();
     let mut ignores: Vec<(String, Vec<u8>)> = Vec::new();
@@ -587,7 +614,8 @@ pub fn files_from_tar(tar: &[u8], main_stem: &str) -> Result<Vec<NewFile>> {
             ignores.push((rel, d));
             continue;
         }
-        if always_ignored(&rel)
+        let board = crate::boards::text::name_of_path(&rel).is_some();
+        if (!board && always_ignored(&rel))
             || texdojo_api::is_build_artifact(&rel, main_stem)
             || size > MAX_FILE_BYTES
         {
@@ -609,18 +637,53 @@ pub fn files_from_tar(tar: &[u8], main_stem: &str) -> Result<Vec<NewFile>> {
         }
     }
     let gi = gi.build()?;
-    Ok(raw
+    let files = raw
         .into_iter()
         .filter(|(rel, _, _)| {
-            !gi.matched_path_or_any_parents(std::path::Path::new("/work").join(rel), false)
-                .is_ignore()
+            crate::boards::text::name_of_path(rel).is_some()
+                || !gi
+                    .matched_path_or_any_parents(std::path::Path::new("/work").join(rel), false)
+                    .is_ignore()
         })
         .map(|(path, data, executable)| NewFile {
             path,
             data,
             executable,
         })
-        .collect())
+        .collect();
+    Ok(WorkFiles {
+        files,
+        stem: main_stem.to_string(),
+        ignore: gi,
+    })
+}
+
+/// The tree a save commits: the work files, plus every file at `tip` the read hides.
+pub fn save_tree(repo: &git2::Repository, tip: Oid, work: &WorkFiles) -> Result<Oid> {
+    let mut files: Vec<NewFile> = work.files.clone();
+    let seen: std::collections::HashSet<String> =
+        files.iter().map(|f| f.path.clone()).collect();
+    let tree = repo.find_commit(tip)?.tree()?;
+    let mut kept: Vec<(String, Oid, bool)> = Vec::new();
+    tree.walk(git2::TreeWalkMode::PreOrder, |dir, entry| {
+        if entry.kind() == Some(git2::ObjectType::Blob) {
+            if let Ok(name) = entry.name() {
+                let path = format!("{dir}{name}");
+                if !seen.contains(&path) && work.hides(&path) {
+                    kept.push((path, entry.id(), entry.filemode() == 0o100755));
+                }
+            }
+        }
+        git2::TreeWalkResult::Ok
+    })?;
+    for (path, id, executable) in kept {
+        files.push(NewFile {
+            path,
+            data: repo.find_blob(id)?.content().to_vec(),
+            executable,
+        });
+    }
+    gitrepo::tree_from_files(repo, &files)
 }
 
 /// Commits the working copy to the session branch if it changed. Returns the branch tip.
@@ -656,7 +719,7 @@ pub async fn save_with(
         .unwrap_or_else(|| "Session save".into());
     let (tip, committed) = with_repo(state, &doc.id, move |repo| {
         let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
-        let tree = gitrepo::tree_from_files(repo, &files)?;
+        let tree = save_tree(repo, tip, &files)?;
         // a resolve turn: the commit merges main into the branch
         let parents: Vec<Oid> = std::iter::once(tip).chain(merge_parent).collect();
         if gitrepo::tree_of(repo, tip)? == tree && merge_parent.is_none() {
@@ -1720,8 +1783,57 @@ mod tests {
             ("work/__pycache__/x.pyc", b"c"),
         ]);
         let files = files_from_tar(&t, "main").unwrap();
-        let names: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        let names: Vec<_> = files.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(names, ["main.tex", "figs/a.pdf"]);
+        assert!(files.hides(".hidden") && files.hides("notes.txt") && files.hides(".gitignore"));
+        assert!(!files.hides("main.tex") && !files.hides(".snippets/sweep.tex"));
+    }
+
+    #[test]
+    fn saves_keep_hidden_files_and_boards() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let f = |p: &str, d: &[u8]| NewFile {
+            path: p.into(),
+            data: d.to_vec(),
+            executable: false,
+        };
+        let tree = gitrepo::tree_from_files(
+            &repo,
+            &[
+                f("main.tex", b"old"),
+                f("gone.tex", b"g"),
+                f(".gitignore", b"notes.txt\n"),
+                f(".texdojo/comments.json", b"[]"),
+                f(".snippets/old.tex", b"o"),
+                f("notes.txt", b"n"),
+            ],
+        )
+        .unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        let tip = repo
+            .commit(None, &sig, &sig, "base", &repo.find_tree(tree).unwrap(), &[])
+            .unwrap();
+        // the session edited main.tex, deleted gone.tex and the old board, made a new one
+        let t = tar_of(&[
+            ("work/main.tex", b"new"),
+            ("work/.gitignore", b"notes.txt\n"),
+            ("work/.snippets/new.tex", b"b"),
+            ("work/.texdojo/comments.json", b"[]"),
+        ]);
+        let work = files_from_tar(&t, "main").unwrap();
+        let out = save_tree(&repo, tip, &work).unwrap();
+        let c = repo
+            .commit(None, &sig, &sig, "save", &repo.find_tree(out).unwrap(), &[])
+            .unwrap();
+        let names: Vec<String> = gitrepo::list_files(&repo, Some(c))
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(
+            names,
+            [".gitignore", ".snippets/new.tex", ".texdojo/comments.json", "main.tex", "notes.txt"]
+        );
     }
 
     #[test]

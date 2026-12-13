@@ -168,25 +168,62 @@ async fn run_build(
         .await?
         .get(1)
         .is_none_or(|b| b.status() != BuildStatus::Ok);
-    let cmd = compile_command(doc.engine(), &doc.main, force, shell_escape);
-    let spec = RunSpec::tex(
-        &image,
-        &state.cfg.run_user,
-        state.cfg.limits.clone(),
-        vec![
+    let snippet_mode = manifest.snippets.is_some();
+    let log_cb = |tx: &mpsc::UnboundedSender<Event>| {
+        let log_tx = tx.clone();
+        move |out| {
+            if let Some(ev) = log_event(out) {
+                let _ = log_tx.send(ev);
+            }
+        }
+    };
+    let mounts = || -> Result<Vec<Mount>> {
+        Ok(vec![
             Mount::ro(state.cfg.host_doc_dir(&doc.id, "snap"), WORKDIR),
             Mount::rw(state.cfg.host_doc_dir(&doc.id, "build"), BUILDDIR),
             crate::volumes::mount(state, &doc.id)?,
-        ],
-        cmd,
-    );
-    let log_tx = tx.clone();
-    let result = texdojo_runner::run(&state.docker, &spec, move |out| {
-        if let Some(ev) = log_event(out) {
-            let _ = log_tx.send(ev);
+        ])
+    };
+    let result = if snippet_mode {
+        let warm =
+            crate::snippets::run_warm(state, &fresh, commit, &image, shell_escape, log_cb(tx))
+                .await
+                .unwrap_or_else(|e| {
+                    warn!(doc = %doc.id, "warm snippet build: {e:#}");
+                    None
+                });
+        match warm {
+            Some(o) => Ok(o),
+            None => {
+                let cmd = crate::snippets::prepare_cold(
+                    state,
+                    &dir.join("build"),
+                    manifest,
+                    fresh.engine(),
+                    &fresh.main,
+                    shell_escape,
+                )?;
+                let spec = RunSpec::tex(
+                    &image,
+                    &state.cfg.run_user,
+                    state.cfg.limits.clone(),
+                    mounts()?,
+                    cmd,
+                );
+                texdojo_runner::run(&state.docker, &spec, log_cb(tx)).await
+            }
         }
-    })
-    .await;
+    } else {
+        let cmd = compile_command(doc.engine(), &doc.main, force, shell_escape);
+        let spec = RunSpec::tex(
+            &image,
+            &state.cfg.run_user,
+            state.cfg.limits.clone(),
+            mounts()?,
+            cmd,
+        );
+        texdojo_runner::run(&state.docker, &spec, log_cb(tx)).await
+    };
     drop(permit);
 
     let outcome = match result {
@@ -260,6 +297,23 @@ async fn run_build(
             pdf_path = Some(format!("pdfs/{commit_s}.pdf"));
         }
     }
+    if snippet_mode && pdf_path.is_some() {
+        match crate::snippets::record(state, &doc.id, commit, &fresh.main, &build_dir).await {
+            Ok(b) => {
+                let broken = b.snippets.iter().filter(|s| !s.errors.is_empty()).count()
+                    + usize::from(!b.errors.is_empty());
+                if broken > 0 {
+                    send_log(
+                        tx,
+                        Stream::Stderr,
+                        format!("texdojo: {broken} snippet(s) have errors; the others built\n"),
+                    );
+                }
+            }
+            Err(e) => warn!(doc = %doc.id, "recording snippets: {e:#}"),
+        }
+        crate::snippets::spawn_spare(state.clone(), fresh.clone());
+    }
     db::finish_build(
         &state.db,
         &build_id,
@@ -322,6 +376,7 @@ pub async fn prune_pdfs(state: &SharedState, doc_id: &str) -> Result<()> {
             continue;
         }
         let _ = std::fs::remove_file(pdfs.join(format!("{c}.pdf")));
+        let _ = std::fs::remove_file(pdfs.join(format!("{c}.snippets.json")));
         db::clear_pdf(&state.db, doc_id, &c).await?;
     }
     Ok(())

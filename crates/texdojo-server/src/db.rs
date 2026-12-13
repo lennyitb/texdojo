@@ -74,9 +74,14 @@ pub struct DocRow {
     pub created_at: String,
     pub updated_at: String,
     pub archived: bool,
+    /// `document` or `snippets`, from the head's `texdojo.toml`.
+    pub kind: String,
 }
 
 impl DocRow {
+    pub fn is_snippets(&self) -> bool {
+        self.kind == texdojo_api::KIND_SNIPPETS
+    }
     pub fn tags(&self) -> Vec<String> {
         json_list(&self.tags)
     }
@@ -202,6 +207,7 @@ pub fn tags_json(tags: &[String]) -> String {
 
 /// Records a new head and what its `texdojo.toml` asks for. Withdrawing the shell
 /// escape request also withdraws its approval, so turning it back on needs a new one.
+#[allow(clippy::too_many_arguments)]
 pub async fn set_head(
     db: &SqlitePool,
     id: &str,
@@ -210,10 +216,11 @@ pub async fn set_head(
     manifest_hash: &str,
     packages: &[String],
     shell_escape_requested: bool,
+    kind: &str,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE documents SET head = ?, last_editor = ?, manifest_hash = ?, packages = ?,
-           shell_escape_requested = ?,
+           shell_escape_requested = ?, kind = ?,
            shell_escape_approved = CASE WHEN ? THEN shell_escape_approved ELSE 0 END,
            updated_at = ?
          WHERE id = ?",
@@ -223,6 +230,7 @@ pub async fn set_head(
     .bind(manifest_hash)
     .bind(to_json(packages))
     .bind(shell_escape_requested)
+    .bind(kind)
     .bind(shell_escape_requested)
     .bind(now())
     .bind(id)
@@ -920,6 +928,7 @@ mod tests {
             created_at: now(),
             updated_at: now(),
             archived: false,
+            kind: texdojo_api::KIND_DOCUMENT.into(),
         }
     }
 

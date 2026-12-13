@@ -85,7 +85,7 @@ pub fn definitions() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "title": {"type": "string", "description": "The friendly name shown in the owner's document list and used as the exported PDF's file name, e.g. \"Lab 8: RC circuits\"."},
                 "slug": {"type": "string", "description": "Optional short path name: 1-40 characters of a-z, 0-9 and -, used to name the document in these tools and as its SSH user name. Leave it out to let the server pick a short one."},
-                "template": {"type": "string", "description": "article (default: a minimal main.tex), empty, or the slug of a document to copy."}
+                "template": {"type": "string", "description": "article (default: a minimal main.tex), snippets (a snippet document: a snippets.tex of \\snippet{title} blocks, each built as its own small cropped page; no preamble to write), empty, or the slug of a document to copy."}
             }, "required": ["title"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),

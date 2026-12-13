@@ -16,6 +16,7 @@ mod manifest;
 mod mcp;
 mod mirror;
 mod sessions;
+mod snippets;
 mod ssh;
 mod volumes;
 mod workspace;
@@ -63,6 +64,8 @@ pub struct AppState {
     pub mcp_throttle: mcp::oauth::Throttle,
     /// Every document's change feed (main moved, build ended).
     pub doc_events: events::Bus,
+    /// Warm snippet builds: engines with a preamble loaded, waiting for a body.
+    pub snippet_spares: snippets::Spares,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -177,6 +180,7 @@ async fn main() -> Result<()> {
         volumes: volumes::Seen::default(),
         mcp_throttle: Default::default(),
         doc_events: events::bus(),
+        snippet_spares: Default::default(),
     });
 
     if state.cfg.token.is_none() {
@@ -318,6 +322,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         volumes: volumes::Seen::default(),
         mcp_throttle: Default::default(),
         doc_events: events::bus(),
+        snippet_spares: Default::default(),
     });
     (state, dir)
 }

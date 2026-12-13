@@ -344,34 +344,68 @@ pub async fn ensure_image(
 pub async fn run(
     docker: &Docker,
     spec: &RunSpec,
-    mut on_log: impl FnMut(LogOutput),
+    on_log: impl FnMut(LogOutput),
 ) -> Result<CompileOutcome> {
+    let id = start(docker, spec).await?;
+    finish(docker, &id, spec.limits.timeout, on_log).await
+}
+
+/// Creates and starts a container for `spec` and returns its id, without waiting for it.
+/// A process in it can then wait for input (say, a named pipe) until [`finish`] is called.
+/// The caller must end it with [`finish`] or [`remove`].
+pub async fn start(docker: &Docker, spec: &RunSpec) -> Result<String> {
     let config = spec.container_config()?;
     let created = docker
         .create_container(None, config)
         .await
         .context("creating container")?;
     let id = created.id;
+    if let Err(e) = docker.start_container(&id, None).await {
+        remove(docker, &id).await;
+        return Err(anyhow::Error::from(e).context("starting compile container"));
+    }
+    Ok(id)
+}
 
-    let mut result = run_and_wait(docker, &id, spec.limits.timeout, &mut on_log).await;
+/// Streams a started container's output (from its start) to `on_log`, waits for it to
+/// exit (killing it after `timeout`), then removes it.
+pub async fn finish(
+    docker: &Docker,
+    id: &str,
+    timeout: Duration,
+    mut on_log: impl FnMut(LogOutput),
+) -> Result<CompileOutcome> {
+    let mut result = run_and_wait(docker, id, timeout, &mut on_log).await;
     if let Ok(outcome) = result.as_mut() {
         outcome.oom_killed = docker
-            .inspect_container(&id, None)
+            .inspect_container(id, None)
             .await
             .ok()
             .and_then(|c| c.state)
             .and_then(|st| st.oom_killed)
             .unwrap_or(false);
     }
+    remove(docker, id).await;
+    result
+}
 
-    let remove = RemoveContainerOptionsBuilder::new()
+/// Force-removes a container, logging (not failing) when that does not work.
+pub async fn remove(docker: &Docker, id: &str) {
+    let opts = RemoveContainerOptionsBuilder::new()
         .force(true)
         .v(true)
         .build();
-    if let Err(e) = docker.remove_container(&id, Some(remove)).await {
-        eprintln!("warning: could not remove container {id}: {e}");
+    if let Err(e) = docker.remove_container(id, Some(opts)).await {
+        if !matches!(
+            e,
+            DockerError::DockerResponseServerError {
+                status_code: 404,
+                ..
+            }
+        ) {
+            eprintln!("warning: could not remove container {id}: {e}");
+        }
     }
-    result
 }
 
 async fn run_and_wait(
@@ -381,11 +415,6 @@ async fn run_and_wait(
     on_log: &mut impl FnMut(LogOutput),
 ) -> Result<CompileOutcome> {
     let started = Instant::now();
-    docker
-        .start_container(id, None)
-        .await
-        .context("starting compile container")?;
-
     let logs_opts = LogsOptionsBuilder::new()
         .follow(true)
         .stdout(true)

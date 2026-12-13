@@ -42,6 +42,13 @@ The editor saves on its own a second or two after you pause. Each of those saves
 | GET | `/documents/{id}/output/{path}` | A file from the latest build's output folder (log, SyncTeX, aux; `{stem}.snippets.json` for a snippet document) |
 | GET | `/documents/{id}/snippets?rev=` | A snippet document's build of a version: `{"commit", "snippets": [{"line", "end_line", "title", "page", "bbox", "offset", "errors"}], "errors"}` |
 | GET | `/documents/{id}/snippets/pdf?rev=&page=` | The snippet build's cropped PDF, or with `page` only that snippet's page, named after its title |
+| GET | `/documents/{id}/boards?rev=` | Snippet boards (`.snippets/<name>.tex`): name, path, link, snippet titles. See [boards.md](boards.md) |
+| POST | `/documents/{id}/boards?dry_run=` | **owner** (unless `dry_run`). New board, empty or from a figure: `{"name"?, "label"?, "line"?, "end_line"?, "file"?}` |
+| DELETE | `/documents/{id}/boards/{name}` | **owner.** Delete a board |
+| POST | `/documents/{id}/boards/{name}/build?rev=` | Build a board with the document's preamble; ndjson events |
+| GET | `/documents/{id}/boards/{name}/build?rev=` | A board's kept build (snippets as above, plus `current` and `notes`) |
+| GET | `/documents/{id}/boards/{name}/pdf?rev=&page=` | Its cropped PDF, or one page |
+| POST | `/documents/{id}/boards/{name}/promote` | **owner** (unless `dry_run`). `{"snippet", "force"?, "dry_run"?}`: put a variant into the linked figure; 409 if the figure changed since |
 | POST | `/documents/{id}/exec` | Run an allowed program (`TEXDOJO_EXEC_ALLOW`) against the head, read-only. Body: `{"cmd": [...]}`. Streams events |
 | POST | `/documents/{id}/approve` | **owner.** `{"approve": true\|false}` (default true): approve or revoke the shell escape `texdojo.toml` asks for |
 | GET | `/documents/{id}/deps` | Packages in the head's `texdojo.toml`, the layer image and whether it's built |

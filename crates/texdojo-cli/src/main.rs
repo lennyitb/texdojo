@@ -234,6 +234,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: SessionCmd,
     },
+    /// Snippet boards: `.snippets/<name>.tex` files of `\snippet{title}` variants that
+    /// build with the document's own preamble, to try versions of a figure side by side.
+    Board {
+        #[command(subcommand)]
+        cmd: BoardCmd,
+    },
     /// Session branches waiting for review.
     Review {
         #[command(subcommand)]
@@ -412,6 +418,57 @@ enum SessionCmd {
     },
     /// End a session: save, then merge (or flag for review).
     End { id: String },
+}
+
+#[derive(Subcommand)]
+enum BoardCmd {
+    /// List the document's boards.
+    Ls {
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Make a board: linked to a figure (--from <label>, or --line N [--end M]) or empty.
+    New {
+        name: Option<String>,
+        /// The \label of the figure, table or equation to vary.
+        #[arg(long)]
+        from: Option<String>,
+        /// A line inside the figure (from 1), when it has no label.
+        #[arg(long)]
+        line: Option<u32>,
+        /// With --line: exactly these lines instead of an environment.
+        #[arg(long)]
+        end: Option<u32>,
+        /// With --line: the file (default: the main file).
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Build a board and list its snippets; --pdf saves the cropped pages.
+    Build {
+        name: String,
+        #[arg(long)]
+        pdf: Option<PathBuf>,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Put a variant (title or number) into the board's linked figure.
+    Promote {
+        name: String,
+        snippet: String,
+        /// Even though the figure changed since the board was made.
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Delete a board (its history keeps it).
+    Rm {
+        name: String,
+        #[arg(long)]
+        doc: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1136,6 +1193,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             }
         }
         Cmd::Session { cmd } => session(&client(&cli)?, cmd).await,
+        Cmd::Board { cmd } => board(&client(&cli)?, cmd).await,
         Cmd::Review { cmd } => review(&client(&cli)?, cmd.as_ref().unwrap_or(&ReviewCmd::Ls)).await,
         Cmd::Backup { cmd } => {
             let c = client(&cli)?;
@@ -2278,4 +2336,146 @@ fn exit_code(code: Option<i64>, timed_out: bool) -> ExitCode {
         Some(c) => ExitCode::from(c.clamp(0, 255) as u8),
         None => ExitCode::from(1),
     }
+}
+
+async fn board(c: &Client, cmd: &BoardCmd) -> Result<ExitCode> {
+    use texdojo_api::{Board, BoardCreated, NewBoard, PromoteRequest, PromoteResult, SnippetBuild};
+    let pull_hint =
+        || eprintln!("texdojo: committed on the server; `texdojo pull` brings it into this folder");
+    match cmd {
+        BoardCmd::Ls { doc } => {
+            let key = doc_key(c, doc.as_deref())?;
+            let bs: Vec<Board> = c.get(&format!("/documents/{}/boards", enc(&key))).await?;
+            if bs.is_empty() {
+                println!("no boards; `texdojo board new --from <label>` makes one");
+            }
+            for b in bs {
+                let link = b
+                    .link
+                    .map(|l| format!(" -> {} in {}", l.label.unwrap_or(l.env), l.file))
+                    .unwrap_or_default();
+                println!("{}{link}: {}", b.name, b.snippets.join(" | "));
+            }
+        }
+        BoardCmd::New {
+            name,
+            from,
+            line,
+            end,
+            file,
+            doc,
+        } => {
+            let key = doc_key(c, doc.as_deref())?;
+            let r: BoardCreated = c
+                .send_json(
+                    Method::POST,
+                    &format!("/documents/{}/boards", enc(&key)),
+                    &NewBoard {
+                        name: name.clone(),
+                        label: from.clone(),
+                        line: *line,
+                        end_line: *end,
+                        file: file.clone(),
+                    },
+                )
+                .await?;
+            println!("made {} (board {})", r.board.path, r.board.name);
+            pull_hint();
+        }
+        BoardCmd::Build { name, pdf, doc } => {
+            let key = doc_key(c, doc.as_deref())?;
+            let end = c
+                .stream(
+                    &format!("/documents/{}/boards/{}/build", enc(&key), enc(name)),
+                    &serde_json::json!({}),
+                )
+                .await?;
+            if end.exit_code != Some(0) {
+                eprintln!("texdojo: board {name} did not build");
+                return Ok(ExitCode::FAILURE);
+            }
+            let b: SnippetBuild = c
+                .get(&format!(
+                    "/documents/{}/boards/{}/build",
+                    enc(&key),
+                    enc(name)
+                ))
+                .await?;
+            let mut n = 0;
+            for s in &b.snippets {
+                let label = if s.current {
+                    "Current".to_string()
+                } else {
+                    n += 1;
+                    format!(
+                        "{n}. {}",
+                        if s.title.is_empty() {
+                            "(untitled)"
+                        } else {
+                            &s.title
+                        }
+                    )
+                };
+                let size = s
+                    .bbox
+                    .map(|b| format!(" {:.0} x {:.0} pt", b[2] - b[0], b[3] - b[1]))
+                    .unwrap_or_default();
+                println!(
+                    "{label}:{size}{}",
+                    if s.errors.is_empty() { "" } else { " (errors)" }
+                );
+                for e in &s.errors {
+                    println!("    {}:{}: {}", e.file, e.line, e.message);
+                }
+            }
+            for e in &b.errors {
+                println!("{}:{}: {}", e.file, e.line, e.message);
+            }
+            for note in &b.notes {
+                println!("note: {note}");
+            }
+            if let Some(p) = pdf {
+                if let Some(bytes) = c
+                    .get_bytes(&format!(
+                        "/documents/{}/boards/{}/pdf",
+                        enc(&key),
+                        enc(name)
+                    ))
+                    .await?
+                {
+                    std::fs::write(p, bytes)?;
+                    println!("saved {}", p.display());
+                }
+            }
+        }
+        BoardCmd::Promote {
+            name,
+            snippet,
+            force,
+            doc,
+        } => {
+            let key = doc_key(c, doc.as_deref())?;
+            let r: PromoteResult = c
+                .send_json(
+                    Method::POST,
+                    &format!("/documents/{}/boards/{}/promote", enc(&key), enc(name)),
+                    &PromoteRequest {
+                        snippet: snippet.clone(),
+                        force: *force,
+                        dry_run: false,
+                    },
+                )
+                .await?;
+            println!("{}", r.message);
+            pull_hint();
+        }
+        BoardCmd::Rm { name, doc } => {
+            let key = doc_key(c, doc.as_deref())?;
+            c.delete(&format!("/documents/{}/boards/{}", enc(&key), enc(name)))
+                .await?;
+            println!("deleted board {name}");
+            pull_hint();
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }

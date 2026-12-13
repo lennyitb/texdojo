@@ -34,18 +34,18 @@ use crate::SharedState;
 /// The snippets file of a new snippet document.
 pub const DEFAULT_FILE: &str = "snippets.tex";
 /// The wrapper, in the build folder.
-const WRAPPER: &str = ".texdojo-snippets.tex";
+pub(crate) const WRAPPER: &str = ".texdojo-snippets.tex";
 /// The named pipe a warm spare reads its body from, in its build folder.
-const PIPE: &str = ".texdojo-go";
+pub(crate) const PIPE: &str = ".texdojo-go";
 /// Ghostscript's bounding boxes, one per page.
-const BBOX: &str = ".texdojo-bbox.txt";
+pub(crate) const BBOX: &str = ".texdojo-bbox.txt";
 /// Room around the ink when cropping, in points.
 pub const CROP_MARGIN: f64 = 4.0;
 /// A warm spare nobody used for this long is stopped.
-const SPARE_IDLE: Duration = Duration::from_secs(10 * 60);
+pub(crate) const SPARE_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Log markers the wrapper writes.
-const START: &str = "texdojo-snippet-start:";
-const END: &str = "texdojo-snippet-end";
+pub(crate) const START: &str = "texdojo-snippet-start:";
+pub(crate) const END: &str = "texdojo-snippet-end";
 
 pub const TEMPLATE_SNIPPETS: &str = r"% Snippets: each \snippet{title} line starts one; it ends at the next.
 % Each is built as its own small page. Lines before the first \snippet are
@@ -135,7 +135,7 @@ fn wrapper(class: &str, options: &str, body: Body) -> String {
 /// The shell script a snippet build runs in its container: one engine run, then
 /// Ghostscript's bounding boxes. It succeeds whenever a PDF came out, so one broken
 /// snippet does not fail the build; its errors are reported per snippet instead.
-fn script(engine: Engine, job: &str, shell_escape: bool) -> String {
+pub(crate) fn script(engine: Engine, job: &str, shell_escape: bool) -> String {
     let program = match engine {
         Engine::Lualatex => "lualatex",
         Engine::Pdflatex => "pdflatex",
@@ -157,7 +157,7 @@ fn script(engine: Engine, job: &str, shell_escape: bool) -> String {
 }
 
 /// Class and options for a manifest's snippets.
-fn class_of(state: &SharedState, m: &Manifest) -> (String, String) {
+pub(crate) fn class_of(state: &SharedState, m: &Manifest) -> (String, String) {
     let s = m.snippets.clone().unwrap_or_default();
     (
         s.class.unwrap_or_else(|| state.cfg.snippets_class.clone()),
@@ -347,6 +347,7 @@ pub fn assemble(
         commit: commit.to_string(),
         snippets,
         errors,
+        notes: vec![],
     }
 }
 
@@ -492,10 +493,10 @@ pub fn page_pdf(pdf: &[u8], page: u32) -> Result<Vec<u8>> {
 
 /// A container whose engine has loaded a snippet document's preamble and waits on its pipe.
 pub struct Spare {
-    container: String,
+    pub(crate) container: String,
     /// What the preamble was loaded from (see [`preamble_key`]).
-    key: String,
-    started: Instant,
+    pub(crate) key: String,
+    pub(crate) started: Instant,
 }
 
 #[derive(Default)]
@@ -504,13 +505,13 @@ pub struct Spares {
 }
 
 impl Spares {
-    fn take(&self, doc: &str) -> Option<Spare> {
+    pub(crate) fn take(&self, doc: &str) -> Option<Spare> {
         self.by_doc.lock().unwrap().remove(doc)
     }
-    fn put(&self, doc: &str, s: Spare) -> Option<Spare> {
+    pub(crate) fn put(&self, doc: &str, s: Spare) -> Option<Spare> {
         self.by_doc.lock().unwrap().insert(doc.to_string(), s)
     }
-    fn container(&self, doc: &str) -> Option<String> {
+    pub(crate) fn container(&self, doc: &str) -> Option<String> {
         self.by_doc
             .lock()
             .unwrap()
@@ -556,7 +557,7 @@ async fn preamble_key(
 
 /// Writes the files at `commit` into `dir`, keeping `dir` itself (a running container
 /// has it mounted) and replacing everything in it.
-fn export_in_place(
+pub(crate) fn export_in_place(
     repo: &git2::Repository,
     commit: Oid,
     dir: &Path,

@@ -36,8 +36,9 @@ const MAX_RESOLVE_TRIES: u8 = 2;
 
 /// A clash Claude was asked to resolve in its current turn.
 #[derive(Debug, Clone)]
-struct Resolving {
+pub(crate) struct Resolving {
     clash: sessions::Clash,
+    attempt: u8,
 }
 
 /// How long a run may keep going after it was asked to stop.
@@ -325,6 +326,8 @@ pub struct RunHandle {
     resolving: Mutex<Option<Resolving>>,
     /// Resolve turns tried for the clash at hand; back to 0 once a merge lands.
     resolve_tries: AtomicU8,
+    /// A turn clashed with main: when this run ends, a new run in the same chat resolves it.
+    next_resolve: AtomicBool,
     /// Main's head when the current turn began: messages sent mid-turn tell Claude
     /// which files the owner changed since.
     pub turn_main: Mutex<Option<String>>,
@@ -609,6 +612,18 @@ pub async fn start(
     doc: &DocRow,
     req: StartRun,
 ) -> ApiResult<AgentRun> {
+    start_inner(state, caller, doc, req, None).await
+}
+
+/// [`start`], or with `resolving`: a resolve run, whose first message (the prompt) asks
+/// Claude to resolve a clash already written into `/work`.
+async fn start_inner(
+    state: &SharedState,
+    caller: &Caller,
+    doc: &DocRow,
+    req: StartRun,
+    resolving: Option<Resolving>,
+) -> ApiResult<AgentRun> {
     // Runs are started by people, on whose credential they run.
     caller.require_owner()?;
     if !caller.may_open(doc) {
@@ -826,15 +841,41 @@ pub async fn start(
         last_message: Mutex::new(String::new()),
         grant,
         resolving: Mutex::new(None),
-        resolve_tries: AtomicU8::new(0),
-        turn_main: Mutex::new(doc.head.clone()),
+        resolve_tries: AtomicU8::new(resolving.as_ref().map_or(0, |r| r.attempt)),
+        next_resolve: AtomicBool::new(false),
+        turn_main: Mutex::new(
+            resolving
+                .as_ref()
+                .map(|r| r.clash.main.to_string())
+                .or_else(|| doc.head.clone()),
+        ),
     });
     state.agent_runs.insert(handle.clone());
     handle.emit(
         "status",
         json!({"status": first_status.as_str(), "session": session.id, "model": row.model, "resume": resume.is_some()}),
     );
-    handle.message(&req.prompt)?;
+    match resolving {
+        Some(r) => {
+            // not the person's words: shown as a resolve event, sent to Claude as a message
+            *handle.last_message.lock().unwrap() = format!(
+                "resolve the clash with {}'s edits in {}",
+                state.cfg.owner_name,
+                r.clash.paths.join(", ")
+            );
+            handle.emit(
+                "resolve",
+                json!({"status": "started", "paths": r.clash.paths, "attempt": r.attempt,
+                       "main": r.clash.main.to_string(), "tip": r.clash.tip.to_string()}),
+            );
+            *handle.resolving.lock().unwrap() = Some(r);
+            handle.in_turn.store(true, Ordering::SeqCst);
+            handle.send(json!({"type": "user", "text": req.prompt}));
+        }
+        None => {
+            handle.message(&req.prompt)?;
+        }
+    }
     info!(run = %rid, doc = %doc.slug, session = %session.id, queued = slot.is_none(), "agent run started");
 
     let ctx = Drive {
@@ -968,13 +1009,22 @@ pub async fn set_accept(state: &SharedState, r: &RunRow, mode: AcceptMode) -> Ap
                         .await?;
                     }
                     sessions::TurnMerge::Conflict(paths) => {
-                        return Err(AppError::new(
-                            StatusCode::CONFLICT,
-                            format!(
-                                "the chat's changes conflict with main in: {}; review the session",
-                                paths.join(", ")
-                            ),
-                        ));
+                        sqlx::query(
+                            "UPDATE agent_turns SET status = 'conflict' WHERE session_id = ? AND status = 'branch'",
+                        )
+                        .bind(&r.session_id)
+                        .execute(&state.db)
+                        .await?;
+                        // Claude resolves it in a new run of the chat
+                        if resolve_in_new_run(state, r, 1).await?.is_none() {
+                            return Err(AppError::new(
+                                StatusCode::CONFLICT,
+                                format!(
+                                    "the chat's changes conflict with main in: {}; review the session",
+                                    paths.join(", ")
+                                ),
+                            ));
+                        }
                     }
                     _ => {}
                 }
@@ -1298,10 +1348,34 @@ async fn drive(
     if let Some(f) = &failure {
         h.emit("error", json!({"message": f}));
     }
+    // The session is free now: a turn that clashed with main gets its resolve run.
+    state.agent_runs.remove(&h.id);
+    if h.next_resolve.load(Ordering::SeqCst) && status == RunStatus::Done {
+        let attempt = h.resolve_tries.load(Ordering::SeqCst) + 1;
+        let next = match get_row(&state.db, &h.id).await {
+            Ok(Some(row)) => resolve_in_new_run(&state, &row, attempt).await,
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.into()),
+        };
+        match next {
+            Ok(Some(run)) => {
+                h.emit(
+                    "resolve",
+                    json!({"status": "started", "run": run.id, "attempt": attempt}),
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                h.emit(
+                    "resolve",
+                    json!({"status": "error", "message": e.message()}),
+                );
+            }
+        }
+    }
     let usage = usage_of(&state.db, &h.id).await.unwrap_or_default();
     h.emit("usage", serde_json::to_value(&usage).unwrap_or_default());
     h.emit("done", json!({"status": status.as_str(), "limit": limit}));
-    state.agent_runs.remove(&h.id);
     *h.log.lock().unwrap() = None;
     info!(run = %h.id, status = status.as_str(), "agent run ended");
 }
@@ -1517,12 +1591,15 @@ pub(crate) async fn accept_turns(
             .execute(&state.db)
             .await;
             h.emit("merge", json!({"status": "conflict", "paths": paths}));
-            // Claude is between turns and the run goes on: let it resolve the clash
-            if idle && !h.finishing.load(Ordering::SeqCst) {
+            // Claude finished its turn (it wasn't stopped): a new run in this chat resolves
+            // the clash as soon as this one ends.
+            let stopped =
+                h.stop_requested.load(Ordering::SeqCst) || h.limit_hit.lock().unwrap().is_some();
+            if idle && !stopped {
                 if h.resolve_tries.load(Ordering::SeqCst) < MAX_RESOLVE_TRIES {
-                    start_resolve(state, h, sid).await;
+                    h.next_resolve.store(true, Ordering::SeqCst);
+                    h.emit("resolve", json!({"status": "queued", "paths": paths}));
                 } else {
-                    h.resolve_tries.store(0, Ordering::SeqCst);
                     h.emit("resolve", json!({"status": "gave_up", "paths": paths}));
                 }
             }
@@ -1536,38 +1613,50 @@ pub(crate) async fn accept_turns(
     }
 }
 
-/// Starts a resolve turn: main is merged into Claude's working copy with conflict
-/// markers in the clashing files, and Claude is asked to resolve them, the owner's text
-/// winning where the two contradict. Its commit merges main into the branch, so it then
-/// merges into main cleanly (unless the owner edited the same lines yet again).
-async fn start_resolve(state: &SharedState, h: &RunHandle, sid: &str) {
-    let clash = match sessions::write_clash(state, sid).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return,
-        Err(e) => {
-            h.emit(
-                "resolve",
-                json!({"status": "error", "message": format!("{e:#}")}),
-            );
-            return;
-        }
+/// Starts a resolve run in a chat whose turn clashed with main: main is merged into
+/// Claude's working copy with conflict markers in the clashing files, and Claude is asked
+/// to resolve them, the owner's text winning where the two contradict. Its commit merges
+/// main into the branch, so it then merges into main cleanly (unless the owner edited the
+/// same lines yet again). None when there is no clash any more.
+///
+/// Boxed: a run's end starts the next run, whose end may start another.
+pub(crate) fn resolve_in_new_run(
+    state: &SharedState,
+    r: &RunRow,
+    attempt: u8,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ApiResult<Option<AgentRun>>> + Send>> {
+    let (state, r) = (state.clone(), r.clone());
+    Box::pin(async move { resolve_run(&state, &r, attempt).await })
+}
+
+async fn resolve_run(state: &SharedState, r: &RunRow, attempt: u8) -> ApiResult<Option<AgentRun>> {
+    let Some(clash) = sessions::write_clash(state, &r.session_id).await? else {
+        return Ok(None);
     };
-    let attempt = h.resolve_tries.fetch_add(1, Ordering::SeqCst) + 1;
-    let owner = state.cfg.owner_name.clone();
-    let prompt = resolve_prompt(&owner, &clash.paths, attempt);
-    *h.turn_main.lock().unwrap() = Some(clash.main.to_string());
-    *h.last_message.lock().unwrap() = format!(
-        "resolve the clash with {owner}'s edits in {}",
-        clash.paths.join(", ")
-    );
-    h.emit(
-        "resolve",
-        json!({"status": "started", "paths": clash.paths, "attempt": attempt,
-               "main": clash.main.to_string(), "tip": clash.tip.to_string()}),
-    );
-    *h.resolving.lock().unwrap() = Some(Resolving { clash });
-    h.in_turn.store(true, Ordering::SeqCst);
-    h.send(json!({"type": "user", "text": prompt}));
+    let doc = db::get_document(&state.db, &r.document_id)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let identity = db::get_identity(&state.db, &r.requested_by)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    let caller = Caller::from_row(&identity);
+    let req = StartRun {
+        prompt: resolve_prompt(&state.cfg.owner_name, &clash.paths, attempt),
+        model: Some(r.model.clone()),
+        session: Some(r.session_id.clone()),
+        limits: None,
+        effort: r.effort.clone(),
+        accept: Some(AcceptMode::Auto),
+    };
+    let run = start_inner(
+        state,
+        &caller,
+        &doc,
+        req,
+        Some(Resolving { clash, attempt }),
+    )
+    .await?;
+    Ok(Some(run))
 }
 
 fn resolve_prompt(owner: &str, paths: &[String], attempt: u8) -> String {

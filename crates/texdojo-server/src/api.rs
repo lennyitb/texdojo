@@ -31,6 +31,7 @@ use crate::docs::{self, with_repo};
 use crate::manifest::{self, Manifest};
 use crate::{agent, backup, builds, gitrepo, image, layers, sessions, volumes, SharedState};
 
+#[derive(Debug)]
 pub struct AppError(StatusCode, String);
 
 impl AppError {
@@ -160,6 +161,10 @@ pub fn router(state: SharedState) -> Router {
         .route(
             "/agent/runs/{rid}/turns/{turn}/revert",
             post(agent::routes::turn_revert),
+        )
+        .route(
+            "/agent/runs/{rid}/turns/{turn}/reviewed",
+            post(agent::routes::turn_reviewed),
         )
         .merge(crate::mcp::owner_routes())
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_bytes))
@@ -584,6 +589,8 @@ async fn restore(
         deleted: 0,
         commit: Some(head.to_string()),
         committed: true,
+        merged: false,
+        rolled: false,
     }))
 }
 
@@ -1058,6 +1065,8 @@ async fn session_upload(
         deleted: 0,
         commit: s.last_commit.clone(),
         committed: false,
+        merged: false,
+        rolled: false,
     }))
 }
 

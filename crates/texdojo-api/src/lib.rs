@@ -203,12 +203,22 @@ pub struct FileList {
 /// First entry (`.texdojo/sync.json`) of a sync upload.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncHeader {
-    /// The commit the local copy started from. A sync whose base is not the head is refused with 409.
+    /// The commit the local copy started from. A sync whose base is not the head is
+    /// refused with 409, unless `merge` asks the server to merge it.
     pub base: Option<String>,
     #[serde(default)]
     pub delete: Vec<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// An editor's automatic save: it may replace the head when the head is this
+    /// owner's own autosave commit that nobody else has seen yet.
+    #[serde(default)]
+    pub autosave: bool,
+    /// When `base` is not the head, three-way merge the upload with the head instead
+    /// of refusing; only a clash on the same lines is refused with 409. The client
+    /// must then pull, since the head holds changes its copy lacks.
+    #[serde(default)]
+    pub merge: bool,
 }
 
 /// Path of the sync header inside an upload.
@@ -222,6 +232,12 @@ pub struct SyncResult {
     pub commit: Option<String>,
     /// Whether the sync made a new commit.
     pub committed: bool,
+    /// The upload started from an older version and was merged with the head.
+    #[serde(default)]
+    pub merged: bool,
+    /// The commit replaced the head's unseen autosave commit instead of stacking a new one.
+    #[serde(default)]
+    pub rolled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +624,29 @@ pub struct RunTurn {
     /// The main-line commit that took it in (or reverted it).
     pub main_commit: Option<String>,
     pub at: String,
+    /// `turn`, or `resolve`: a turn TeX dojo started so Claude would resolve a clash
+    /// between its work and the owner's edits.
+    #[serde(default = "turn_kind")]
+    pub kind: String,
+    /// A resolve turn: the owner's main line it merged with, and the chat's tip before it.
+    #[serde(default)]
+    pub resolves_main: Option<String>,
+    #[serde(default)]
+    pub resolves_tip: Option<String>,
+    /// A resolve turn: the files that clashed.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// False for a resolve turn the owner hasn't looked at yet.
+    #[serde(default = "yes")]
+    pub reviewed: bool,
+}
+
+fn turn_kind() -> String {
+    "turn".into()
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A read-only folder attached to a document (`/volumes/<name>` in its containers).

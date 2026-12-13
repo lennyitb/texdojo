@@ -331,7 +331,14 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
         .context("the session is gone")?;
     let saved = {
         let _g = w.live.lock.lock().await;
-        sessions::save_with(state, &s, Some(message), vec![("Via".into(), "MCP".into())]).await?
+        sessions::save_with(
+            state,
+            &s,
+            Some(message),
+            vec![("Via".into(), "MCP".into())],
+            None,
+        )
+        .await?
     };
     let merged = sessions::merge_turn(state, &s.id, true, vec![]).await?;
     Ok(match (saved.1, merged) {

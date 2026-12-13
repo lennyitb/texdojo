@@ -1549,6 +1549,7 @@ async fn push(c: &Client, doc: &Doc, state: &mut State, message: Option<&str>) -
         base: state.base.clone(),
         delete: gone.clone(),
         message: message.map(str::to_string),
+        ..Default::default()
     };
     let root = doc.root.clone();
     let paths = changed.clone();

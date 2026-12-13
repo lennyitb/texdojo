@@ -217,15 +217,57 @@ pub async fn run_message(
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     load_run(&state, &c, &rid).await?;
     let h = live(&state, &rid)?;
-    if h.idle() && h.auto_accept.load(std::sync::atomic::Ordering::SeqCst) {
-        // Between turns in accept-edits mode, catch up with main before Claude reads /work.
-        crate::sessions::follow_main(&state, &h.session_id).await?;
+    let head = crate::db::get_document(&state.db, &h.document_id)
+        .await?
+        .and_then(|d| d.head);
+    let mut note = None;
+    if h.idle() {
+        if h.auto_accept.load(std::sync::atomic::Ordering::SeqCst) {
+            // Between turns in accept-edits mode, catch up with main before Claude reads /work.
+            crate::sessions::follow_main(&state, &h.session_id).await?;
+        }
+        *h.turn_main.lock().unwrap() = head;
+    } else {
+        // Mid-turn: say which files the owner changed on main since the turn began. Claude's
+        // /work doesn't have those edits yet; they merge when the turn ends.
+        let since = h.turn_main.lock().unwrap().clone();
+        if let (Some(from), Some(to)) = (since, head) {
+            let paths = changed_since(&state, &h.document_id, &from, &to)
+                .await
+                .unwrap_or_default();
+            if !paths.is_empty() {
+                note = Some(format!(
+                    "[TeX dojo] Since this turn began, {} changed {} on the main line. Your /work doesn't have those edits yet; they merge with yours when this turn ends. Avoid rewriting the lines they touched, or there will be a clash to resolve.",
+                    state.cfg.owner_name,
+                    paths.join(", ")
+                ));
+            }
+        }
     }
-    let queued = h.message(&m.text)?;
+    let queued = h.message_with_note(&m.text, note.as_deref())?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"queued": queued})),
     ))
+}
+
+/// Files that differ between two main-line commits.
+async fn changed_since(
+    state: &SharedState,
+    doc: &str,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<Vec<String>> {
+    if from == to {
+        return Ok(vec![]);
+    }
+    let (from, to) = (git2::Oid::from_str(from)?, git2::Oid::from_str(to)?);
+    crate::docs::with_repo(state, doc, move |repo| {
+        let a = crate::gitrepo::tree_of(repo, from)?;
+        let b = crate::gitrepo::tree_of(repo, to)?;
+        crate::gitrepo::changed_paths(repo, Some(a), b)
+    })
+    .await
 }
 
 pub async fn run_interrupt(
@@ -303,6 +345,17 @@ pub async fn turn_revert(
 ) -> ApiResult<Json<texdojo_api::RunTurn>> {
     let r = load_run(&state, &c, &rid).await?;
     Ok(Json(runs::revert_turn(&state, &c, &r, turn).await?))
+}
+
+pub async fn turn_reviewed(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path((rid, turn)): Path<(String, u32)>,
+) -> ApiResult<StatusCode> {
+    c.require_owner()?;
+    let r = load_run(&state, &c, &rid).await?;
+    runs::mark_reviewed(&state, &r, turn).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize, Default)]

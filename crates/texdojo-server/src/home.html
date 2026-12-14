@@ -5,40 +5,58 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TeX dojo</title>
 <style>
+  @font-face { font-family: "Rosarivo"; src: url("{{base}}/Rosarivo-Regular.ttf") format("truetype"); font-weight: 400; font-style: normal; font-display: swap; }
   body { margin: 0; font: 17px/1.55 Georgia, serif; color: #2a1608; background: #fdf6e8; }
   main { max-width: 720px; margin: 0 auto; padding: 40px 20px 60px; }
-  h1 { font-size: 44px; margin: 0; letter-spacing: -0.5px; }
-  .tag { margin: 4px 0 28px; font-size: 20px; color: #7a4a1c; }
-  img { width: 100%; height: auto; border-radius: 10px; box-shadow: 0 6px 24px rgba(90,16,0,.25); }
+  header { display: flex; align-items: center; gap: 22px; margin: 0 0 30px; }
+  .logo { flex: none; width: 132px; height: 132px; }
+  h1 { font: 400 56px/1.1 "Rosarivo", Georgia, serif; margin: 0; letter-spacing: 0; }
+  .tag { margin: 6px 0 0; font-size: 20px; color: #7a4a1c; }
+  @media (max-width: 560px) {
+    header { gap: 14px; }
+    .logo { width: 84px; height: 84px; }
+    h1 { font-size: 40px; }
+    .tag { font-size: 17px; }
+  }
+  .diagram { width: 100%; height: auto; border-radius: 10px; box-shadow: 0 6px 24px rgba(90,16,0,.25); }
   h2 { margin: 36px 0 8px; font-size: 24px; }
   ul { padding-left: 20px; margin: 0; }
   li { margin: 6px 0; }
   a { color: #a0350f; }
   code { font-size: 15px; background: #f3e4c4; padding: 1px 5px; border-radius: 4px; }
   footer { margin-top: 40px; font-size: 15px; color: #7a4a1c; }
+  /* TeX and LaTeX logos, as Knuth and Lamport set them */
+  .tex { white-space: nowrap; }
+  .tex .e { text-transform: uppercase; position: relative; top: 0.215em; margin: 0 -0.125em 0 -0.1667em; }
+  .tex .a { text-transform: uppercase; font-size: 0.75em; position: relative; top: -0.25em; margin: 0 -0.15em 0 -0.36em; }
 </style>
 </head>
 <body>
 <main>
-<h1>TeX dojo</h1>
-<p class="tag">A LaTeX server and a LaTeX editor, made for each other.</p>
-<img src="{{base}}/yinyang.svg" alt="Yin-yang diagram: the server and the editor as two halves of one whole">
+<header>
+<img class="logo" src="{{base}}/icon.svg" alt="TeX dojo logo: a torii gate before a rising sun">
+<div>
+<h1><span class="tex" role="img" aria-label="TeX">T<span class="e">e</span>X</span> dojo</h1>
+<p class="tag">A <span class="tex" role="img" aria-label="LaTeX">L<span class="a">a</span>T<span class="e">e</span>X</span> server and a <span class="tex" role="img" aria-label="LaTeX">L<span class="a">a</span>T<span class="e">e</span>X</span> editor, made for each other.</p>
+</div>
+</header>
+<img class="diagram" src="{{base}}/yinyang.svg" alt="Yin-yang diagram: the server and the editor as two halves of one whole">
 
 <h2>The server</h2>
 <ul>
-  <li><b>A free-range space for AI agents.</b> Every document has its own offline sandbox with a full TeX Live, so an agent can run anything and break nothing that matters.</li>
+  <li><b>A free-range space for AI agents.</b> Every document has its own offline sandbox with a full <span class="tex" role="img" aria-label="TeX">T<span class="e">e</span>X</span> Live, so an agent can run anything and break nothing that matters.</li>
   <li><b>A managed document library.</b> Each document is a git repository: every change is a version, and nightly backups go wherever you like.</li>
   <li><b>An agent harness that forgives mistakes.</b> Claude works on its own branch, each turn is one commit you can undo, and clashes with your own edits get resolved instead of lost.</li>
 </ul>
 
 <h2>The editor</h2>
 <ul>
-  <li><b>SyncTeX that actually works.</b> Click a word in the PDF and land on its line: 94% exact on a real lab report, against 32% for the usual VS Code setup.</li>
+  <li><b>Sync<span class="tex" role="img" aria-label="TeX">T<span class="e">e</span>X</span> that actually works.</b> Click a word in the PDF and land on its line: 94% exact on a real lab report, against 32% for the usual VS Code setup.</li>
   <li><b>Tools built to work with each other.</b> Vim, the PDF, Claude, comments and snippet boards share one keymap and one model of the document, instead of being cobbled together from plugins.</li>
 </ul>
 
 <h2>Borrow freely</h2>
-<p>Building your own TeX editor? Take any idea here you like. The code lives on GitHub: the <a href="https://github.com/lennyitb/texdojo">server</a> and the <a href="https://github.com/lennyitb/texdojo-editor">editor</a>.</p>
+<p>Building your own <span class="tex" role="img" aria-label="TeX">T<span class="e">e</span>X</span> editor? Take any idea here you like. The code lives on GitHub: the <a href="https://github.com/lennyitb/texdojo">server</a> and the <a href="https://github.com/lennyitb/texdojo-editor">editor</a>.</p>
 
 <footer>This is a personal server. Run your own on any host with Docker.</footer>
 </main>

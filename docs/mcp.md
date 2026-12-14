@@ -25,8 +25,8 @@ Run `/mcp` in Claude Code to sign in. It's the same page, and its name defaults 
 | `list_files`, `read_file` | The working copy at `/work`, with build output. Text comes back with line numbers, and images as images |
 | `write_file`, `edit_file` | Write a file, or replace one exact passage in it |
 | `shell` | `bash -c` in the document's container: TeX Live, latexmk, Python, the document's packages, **no network**. 120 s by default, 600 s at most |
-| `compile` | The server's real build (the PDF you see), with the TeX errors |
-| `view_pdf` | A page of the latest PDF as an image |
+| `compile` | The server's real build (the PDF you see, live in the editor's preview), with the TeX errors. `wait: false` starts it and returns at once |
+| `view_pdf` | A page of the connection's latest compile (or main's latest build) as an image, waiting for a compile still running. The editor marks the page |
 | `history`, `diff` | Commits on main with their authors and builds, and diffs between revisions |
 
 ## How edits land
@@ -36,6 +36,7 @@ Each connection is an agent identity named after the connection, with `*` scope 
 - **Before every call** the session catches up with main, so it sees what you and other chats changed.
 - **After every call that changes files** the working copy is committed (author = the connection's name, `Via: MCP` trailer) and merged into main right away. A tool's answer says where the change went.
 - **On a conflict**, when main changed the same lines during the call, the commit stays on the session branch and waits for `texdojo review`. Claude is told so and can fix it itself.
+- **Builds follow the edits.** Once a connection's edits have been quiet for 15 s, main builds on its own, unless a build of that version already ran or is running, so your preview always catches up. If that build, or a compile Claude started without waiting, fails, the connection's next tool result starts with the error.
 - Build output (`aux`, `log`, `pdf`, ...) and `.gitignore`d files are never committed.
 - An MCP session ends after `TEXDOJO_SESSION_IDLE_MINS` without calls. When the server needs room for another session, it also ends MCP sessions that have been idle for over a minute. Nothing is lost, because everything was already merged.
 

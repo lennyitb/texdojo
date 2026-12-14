@@ -9,7 +9,7 @@
 //! on one document without tracking each other.
 
 pub mod oauth;
-mod tools;
+pub(crate) mod tools;
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -35,6 +35,16 @@ catches up with main, so the owner and other Claudes see your edits at once. Use
 real build (the PDF the owner sees) and view_pdf to look at pages. Prefer edit_file for small changes. \
 Build output files (aux, log, pdf) are never committed. Extra packages go in texdojo.toml, then run \
 `texdojo deps apply` in the shell.\n\n\
+Check your work visually when it matters. The owner watches the document's preview while you work: \
+every compile shows there as it runs and each view_pdf call marks the page you're looking at, so \
+compile here and not with latexmk in the shell. TeX dojo also builds main once your edits go quiet, \
+and if a compile you started fails, your next tool result says so. You decide whether to wait: after \
+changes that affect layout (figures, tables, page breaks, a new package or class option), compile and \
+view_pdf the pages you changed (110 dpi default; 80 to scan layout, 150 to read a figure's small text), \
+looking for what the log can't show: float placement, text in the margin, ?? references, overlapping \
+plot labels, bad page breaks. For other changes, compile with wait false and carry on; view_pdf waits \
+for a running build. Builds take 10-30 s and run one at a time, so compile at checkpoints, and say \
+which pages you checked when you did.\n\n\
 Don't hard-wrap LaTeX prose: write each paragraph on one line, however long; the owner's editor wraps \
 on screen. Keep meaningful breaks (blank lines between paragraphs, \\\\, one \\item per line, \
 \\begin/\\end and sectioning on their own lines, code, tables and math as laid out). When your change \

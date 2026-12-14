@@ -37,6 +37,7 @@ The editor saves on its own a second or two after you pause. Each of those saves
 | Method | Path | Does |
 |---|---|---|
 | POST | `/documents/{id}/builds` | Compile a version. Body (optional): `{"rev"?, "main"?, "engine"?}`. Streams events |
+| GET | `/documents/{id}/builds/{bid}/log` | A running build's log so far, then the rest as it comes (the same ndjson events as the build's own stream); `404` once it has ended |
 | GET | `/documents/{id}/builds` | Recent builds: commit, status (`running`, `ok`, `failed`, `timeout`, `error`), time, warnings, whether a PDF is kept |
 | GET | `/documents/{id}/pdf?rev=` | The kept PDF of a version (tags and the last `TEXDOJO_PDF_KEEP` builds keep theirs). `Content-Disposition` names it after the friendly name, e.g. `Lab 8 - RC circuits.pdf` |
 | GET | `/documents/{id}/output/{path}` | A file from the latest build's output folder (log, SyncTeX, aux; `{stem}.snippets.json` for a snippet document) |
@@ -66,7 +67,7 @@ options = "11pt"
 
 A build runs the engine once (no latexmk) and sets every snippet as its own page, cropped to its ink. One broken snippet does not fail the build: its errors are listed on that snippet. After a build the server keeps the next one warm: an engine in a container with the preamble already loaded, waiting for the body, so the next edit builds in well under a second when only the snippets changed. Any other file changing (the preamble, `texdojo.toml`, figures) makes the next build a cold one. A warm build left unused for 10 minutes is stopped; `TEXDOJO_SNIPPETS_WARM=0` turns them off.
 
-Builds of one document run one at a time (`409` while busy). While the compile image is missing or building, builds answer `503`.
+Builds of one document run one at a time: a build asked for while another runs waits for it (up to 10 minutes) and says so in its log. A build of the same files as the last passing build reuses its PDF instead of compiling again. While the compile image is missing or building, builds answer `503`.
 
 ## Agent sessions
 
@@ -196,8 +197,10 @@ Streaming routes answer `application/x-ndjson`: one JSON object per line.
 
 ```json
 {"type":"head","commit":"<new tip of main>","editor":"claude-ai"}
-{"type":"build","build_id":"...","commit":"...","status":"ok"}
+{"type":"build","build_id":"...","commit":"...","status":"running","by":{"name":"claude-code","agent":true,"session":"..."},"on_main":true}
+{"type":"build","build_id":"...","commit":"...","status":"failed","by":{...},"on_main":true,"error":"Undefined control sequence. (main.tex:12)"}
+{"type":"view","by":{"name":"claude-code","agent":true},"commit":"...","page":4}
 {"type":"keepalive"}
 ```
 
-`head` comes whenever main moves (`editor` is the identity that moved it, left out when unknown). `build` comes when any build of the document ends, `status` as in the builds list; its commit is not always main's (agent turns build their session branch). `keepalive` comes after 20 s of quiet, and the server checks the head again then, so a move it missed still shows up.
+`head` comes whenever main moves (`editor` is the identity that moved it, left out when unknown). `build` comes when any build of the document starts (`running`) and when it ends, `status` as in the builds list. `by` says who started it: `name` (an identity), `agent` (Claude: a chat, an MCP connection, an agent's SSH session), `auto` (TeX dojo built an agent's work when it went quiet), `session` and `run` (the chat it came from). `on_main` is false for a chat turn still on its own branch. `error` is the first TeX error of a build that did not pass. `view` comes when Claude looks at a page (`view_pdf`, `texdojo view`), or at a board's snippet (`board`, `snippet`). `keepalive` comes after 20 s of quiet, and the server checks the head again then, so a move it missed still shows up.

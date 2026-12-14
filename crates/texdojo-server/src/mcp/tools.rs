@@ -140,7 +140,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "shell",
             "title": "Run a shell command",
-            "description": "Runs a bash command in the document's sandbox, in /work: TeX Live, latexmk, Python and the document's packages, no network. Returns the exit code and output. File changes are committed and merged into main afterwards. For the real build, prefer compile. `texdojo deps apply` rebuilds packages after editing texdojo.toml.",
+            "description": "Runs a bash command in the document's sandbox, in /work: TeX Live, latexmk, Python and the document's packages, no network. Returns the exit code and output. File changes are committed and merged into main afterwards. Don't compile here: use compile, which the owner can see. `texdojo deps apply` rebuilds packages after editing texdojo.toml.",
             "inputSchema": {"type": "object", "properties": {
                 "document": doc_prop(),
                 "command": {"type": "string"},
@@ -152,17 +152,18 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "compile",
             "title": "Compile",
-            "description": "Commits the working copy and compiles the document with the server's real build (the PDF the owner sees). Returns the result and the TeX errors; the full log is at /run/texdojo/build.log for shell. With board, builds that snippet board instead (about 1 s warm, 6 s cold) and returns each snippet's page, size and errors; the document's own build is left alone.",
+            "description": "Commits the working copy and compiles the document with the server's real build (the PDF the owner sees; the owner's preview shows this build while it runs). Returns the result and the TeX errors; the full log is at /run/texdojo/build.log for shell. With wait false it returns at once and the build goes on: view_pdf waits for it, and if it fails a later tool result says so. With board, builds that snippet board instead (about 1 s warm, 6 s cold) and returns each snippet's page, size and errors; the document's own build is left alone.",
             "inputSchema": {"type": "object", "properties": {
                 "document": doc_prop(),
-                "board": {"type": "string", "description": "Build this snippet board (.snippets/<board>.tex) instead of the document."}
+                "board": {"type": "string", "description": "Build this snippet board (.snippets/<board>.tex) instead of the document."},
+                "wait": {"type": "boolean", "description": "Wait for the build and return its errors (default true). False: start it and carry on."}
             }, "required": ["document"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
         json!({
             "name": "view_pdf",
             "title": "View a PDF page",
-            "description": "Renders a page of the document's latest built PDF as an image. With board, renders one snippet of that board's latest build instead (snippet: its title or number; \"current\" for the Current tile).",
+            "description": "Renders a page of your latest compile (or main's latest build, if you haven't compiled) as an image, waiting for a compile of your work that is still running; the owner's preview marks the page you look at. With board, renders one snippet of that board's latest build instead (snippet: its title or number; \"current\" for the Current tile).",
             "inputSchema": {"type": "object", "properties": {
                 "document": doc_prop(),
                 "board": {"type": "string", "description": "A snippet board's name, to look at its build instead of the document's."},
@@ -333,7 +334,13 @@ pub async fn call(state: &SharedState, caller: &Caller, name: &str, args: &Value
         "release_class" => release_class(state, caller, args).await,
         _ => Err(AppError::new(StatusCode::BAD_REQUEST, "unknown tool")),
     };
-    r.unwrap_or_else(|e| ToolResult::error(e.message().to_string()))
+    let mut r = r.unwrap_or_else(|e| ToolResult::error(e.message().to_string()));
+    let notes = state.activity.take_notices(&caller.id);
+    if !notes.is_empty() {
+        let text = format!("Before this: {}\n", notes.join("\n"));
+        r.content.insert(0, json!({"type": "text", "text": text}));
+    }
+    r
 }
 
 /// Cuts the middle out of long text.
@@ -394,11 +401,11 @@ fn work_path(p: &str) -> ApiResult<String> {
 
 // ---------------------------------------------------------------- the session behind a call
 
-struct Work {
-    doc: DocRow,
-    s: SessionRow,
-    live: Arc<Live>,
-    container: String,
+pub(crate) struct Work {
+    pub(crate) doc: DocRow,
+    pub(crate) s: SessionRow,
+    pub(crate) live: Arc<Live>,
+    pub(crate) container: String,
 }
 
 /// The connection's session on the document, started if needed and caught up with main.
@@ -454,6 +461,10 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
     };
     let saved = (saved.0, saved.1);
     let merged = sessions::merge_turn(state, &s.id, true, vec![]).await?;
+    if matches!(merged, TurnMerge::Merged { .. }) {
+        let by = crate::activity::By::session(state, &s).await;
+        crate::activity::edited(state, &w.doc, by);
+    }
     let line: String = match (saved.1, merged) {
         (false, TurnMerge::Nothing) => "No files changed.".into(),
         (_, TurnMerge::Merged { main, .. }) => format!(
@@ -974,7 +985,26 @@ async fn compile(state: &SharedState, caller: &Caller, args: &Value) -> ApiResul
         }
     })
     .await?;
-    let (text, ok) = sessions::build_check(state, &s, commit).await;
+    let wait = args.get("wait").and_then(Value::as_bool).unwrap_or(true);
+    if !wait {
+        let by = crate::activity::By::session(state, &s).await.notifying();
+        let (st, s2) = (state.clone(), s.clone());
+        tokio::spawn(async move {
+            let _ = sessions::build_check(&st, &s2, commit, by).await;
+        });
+        return Ok(ToolResult::text(format!(
+            "{note}\nStarted the build of {}{}; the owner's preview shows it as it runs. \
+             view_pdf waits for it, and if it fails, a later tool result tells you.",
+            docs::short(&commit.to_string()),
+            if on_main {
+                ""
+            } else {
+                " (your branch, not merged into main yet)"
+            }
+        )));
+    }
+    let by = crate::activity::By::session(state, &s).await;
+    let (text, ok) = sessions::build_check(state, &s, commit, by).await;
     let mut out = format!("{note}\n{text}");
     if !on_main {
         out.push_str("(built your branch, which is not merged into main yet)\n");
@@ -1008,13 +1038,24 @@ async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResu
     let doc = docs::load(state, caller, key).await?;
     let page = num(args, "page").unwrap_or(1).max(1);
     let dpi = num(args, "dpi").unwrap_or(110).clamp(50, 200);
-    let Some(b) = db::list_builds(&state.db, &doc.id, 50)
-        .await?
-        .into_iter()
-        .find(|b| b.pdf_path.is_some())
-    else {
+    // the caller's own work: its branch (when a merge is waiting) and main
+    let w = work(state, caller, key).await?;
+    let bref = sessions::branch_ref(&w.s.id);
+    let tips: Vec<Oid> = with_repo(state, &doc.id, move |repo| {
+        let mut v = Vec::new();
+        if let Some(t) = gitrepo::ref_tip(repo, &bref)? {
+            v.push(t);
+        }
+        if let Some(h) = gitrepo::head(repo)? {
+            v.push(h);
+        }
+        Ok(v)
+    })
+    .await?;
+    let waited = crate::activity::wait_for_builds(state, &doc.id, &tips).await;
+    let Some(b) = crate::activity::pick_build(state, &doc.id, tips).await else {
         return Ok(ToolResult::error(
-            "there is no built PDF yet; run compile first",
+            "there is no built PDF of your work yet; run compile first",
         ));
     };
     let pdf = tokio::fs::read(
@@ -1043,18 +1084,27 @@ async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResu
             return Ok(ToolResult::error(format!("the PDF has {n} pages")));
         }
     }
-    let w = work(state, caller, key).await?;
     let png = match render(state, &w, pdf, page, dpi).await? {
         Ok(p) => p,
         Err(m) => return Ok(ToolResult::error(m)),
     };
+    let by = crate::activity::By::session(state, &w.s).await;
+    crate::events::viewed(
+        state,
+        &doc.id,
+        by.public,
+        Some(b.commit_sha.clone()),
+        Some(page as u32),
+        None,
+    );
     let mut content = vec![json!({
         "type": "image",
         "data": base64::engine::general_purpose::STANDARD.encode(&png),
         "mimeType": "image/png",
     })];
     content.push(json!({"type": "text", "text": format!(
-        "Page {page}{} of the PDF built from {} ({}).",
+        "{}Page {page}{} of the PDF built from {} ({}).",
+        if waited { "(Waited for the build of your work.) " } else { "" },
         pages.map(|n| format!(" of {n}")).unwrap_or_default(),
         docs::short(&b.commit_sha),
         b.started_at
@@ -1133,7 +1183,7 @@ async fn diff(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<T
 }
 
 /// Renders `page` of `pdf` in the session's container: Ok(PNG) or Err(message).
-async fn render(
+pub(crate) async fn render(
     state: &SharedState,
     w: &Work,
     pdf: Vec<u8>,
@@ -1169,6 +1219,36 @@ async fn render(
 }
 
 // ---------------------------------------------------------------- snippet boards
+
+/// A board snippet by title, number from 1, or "current".
+pub(crate) fn pick_snippet<'a>(
+    built: &'a texdojo_api::SnippetBuild,
+    which: &str,
+) -> std::result::Result<&'a texdojo_api::Snippet, String> {
+    let variants: Vec<&texdojo_api::Snippet> =
+        built.snippets.iter().filter(|s| !s.current).collect();
+    let pick = if which.eq_ignore_ascii_case("current") {
+        built.snippets.iter().find(|s| s.current)
+    } else {
+        variants
+            .iter()
+            .find(|s| s.title == which)
+            .or_else(|| {
+                variants
+                    .iter()
+                    .find(|s| s.title.eq_ignore_ascii_case(which))
+            })
+            .or_else(|| {
+                which
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n >= 1)
+                    .and_then(|n| variants.get(n - 1))
+            })
+            .copied()
+    };
+    pick.ok_or_else(|| format!("no snippet {which:?} in this board's build"))
+}
 
 /// The commit an MCP call works on after `finish`: main, or the session's branch when
 /// it could not merge.
@@ -1283,33 +1363,14 @@ async fn view_board(
         )));
     };
     let which = arg(args, "snippet").unwrap_or("1").trim().to_string();
-    let variants: Vec<&texdojo_api::Snippet> =
-        built.snippets.iter().filter(|s| !s.current).collect();
-    let pick = if which.eq_ignore_ascii_case("current") {
-        built.snippets.iter().find(|s| s.current)
-    } else {
-        variants
-            .iter()
-            .find(|s| s.title == which)
-            .or_else(|| {
-                variants
-                    .iter()
-                    .find(|s| s.title.eq_ignore_ascii_case(&which))
-            })
-            .or_else(|| {
-                which
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|n| *n >= 1)
-                    .and_then(|n| variants.get(n - 1))
-            })
-            .copied()
-    };
-    let Some(s) = pick else {
-        return Ok(ToolResult::error(format!(
-            "no snippet {which:?} in board {name}'s build:\n{}",
-            crate::boards::summary(&name, &built)
-        )));
+    let s = match pick_snippet(&built, &which) {
+        Ok(s) => s,
+        Err(e) => {
+            return Ok(ToolResult::error(format!(
+                "{e}:\n{}",
+                crate::boards::summary(&name, &built)
+            )))
+        }
     };
     let Some(page) = s.page else {
         return Ok(ToolResult::error(format!(
@@ -1335,6 +1396,15 @@ async fn view_board(
     } else {
         s.title.clone()
     };
+    let by = crate::activity::By::session(state, &w.s).await;
+    crate::events::viewed(
+        state,
+        &doc.id,
+        by.public,
+        Some(built.commit.clone()),
+        None,
+        Some((name.clone(), title.clone())),
+    );
     let mut text = format!(
         "\"{title}\" from board {name}, built from {}.",
         docs::short(&built.commit)

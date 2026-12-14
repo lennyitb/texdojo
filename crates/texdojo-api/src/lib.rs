@@ -1001,12 +1001,33 @@ pub enum Event {
     Error { message: String },
 }
 
+/// Who started a build or looked at a page, on the change feed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BuildBy {
+    /// An identity name: the owner, an MCP connection ("claude-code"), a chat's agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Claude started it (an editor chat, an MCP connection, an agent's SSH session).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent: bool,
+    /// TeX dojo started it when an agent's work ended (the end-of-turn build).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    /// The agent session (an editor chat's session) it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The agent run it came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+}
+
 /// One line of a document's change feed, `GET /documents/{id}/events` (ndjson).
 ///
 /// The feed opens with a `head` line for the current main line, so a client that
 /// reconnects learns what it missed. After that: a `head` line whenever main moves
 /// (a save, an MCP edit, an accepted agent turn, a restore...), a `build` line when
-/// any build of the document ends, and a `keepalive` line every 20 s of quiet.
+/// any build of the document starts (`running`) and ends, a `view` line when Claude looks
+/// at a page, and a `keepalive` line every 20 s of quiet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum DocEvent {
@@ -1021,7 +1042,35 @@ pub enum DocEvent {
         build_id: String,
         /// The commit built; not always main (agent turns build their session branch).
         commit: String,
+        /// `running` when the build starts, then how it ended.
         status: BuildStatus,
+        /// Who started it, when the server knows (servers before 2026-12 send nothing).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<BuildBy>,
+        /// Whether `commit` was main's tip (or behind it) when the build started; false for
+        /// a chat turn still on its own branch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_main: Option<bool>,
+        /// The first TeX error, for a build that did not pass.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Claude looked at a page of a build, or at a snippet of a board (`view_pdf`,
+    /// `texdojo view`).
+    View {
+        by: BuildBy,
+        /// The commit of the build looked at.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        /// The page of the document's PDF, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
+        /// A board's name, when Claude looked at a snippet instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        board: Option<String>,
+        /// The snippet's title ("Current" for the Current tile).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snippet: Option<String>,
     },
     /// A snippet board of the document was built (by anyone: the editor, MCP, an agent).
     Board {

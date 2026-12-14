@@ -1,5 +1,6 @@
 //! TeX dojo server.
 
+mod activity;
 mod agent;
 mod api;
 mod auth;
@@ -69,6 +70,8 @@ pub struct AppState {
     pub doc_events: events::Bus,
     /// Warm snippet builds: engines with a preamble loaded, waiting for a body.
     pub snippet_spares: snippets::Spares,
+    /// Builds asked for and running, their live logs, notes for agents.
+    pub activity: activity::Activity,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -184,6 +187,7 @@ async fn main() -> Result<()> {
         mcp_throttle: Default::default(),
         doc_events: events::bus(),
         snippet_spares: Default::default(),
+        activity: Default::default(),
     });
 
     if state.cfg.token.is_none() {
@@ -329,6 +333,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         mcp_throttle: Default::default(),
         doc_events: events::bus(),
         snippet_spares: Default::default(),
+        activity: Default::default(),
     });
     (state, dir)
 }

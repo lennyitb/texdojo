@@ -22,7 +22,7 @@ use crate::snippets::{self, Spare, BBOX, END, PIPE, START, WRAPPER};
 use crate::{gitrepo, manifest, SharedState};
 
 /// Board builds server-wide at once, beside the document builds' own slots.
-static SLOTS: Semaphore = Semaphore::const_new(1);
+pub(crate) static SLOTS: Semaphore = Semaphore::const_new(1);
 
 /// The engine's job name in a board build.
 const JOB: &str = "board";
@@ -242,6 +242,9 @@ async fn spare_key(
     h.update(doc.engine.as_bytes());
     h.update(p.preamble.as_bytes());
     h.update(p.width.as_bytes());
+    if let Ok(plan) = crate::classes::plan_for(state, doc, commit).await {
+        h.update(plan.key().as_bytes());
+    }
     let main = doc.main.clone();
     let prefix = format!("{}/", texdojo_api::BOARDS_DIR);
     let h = with_repo(state, &doc.id, move |repo| {
@@ -374,6 +377,7 @@ async fn run(
             write(&out.join(WRAPPER), &wrapper(p.width, Body::File), own)?;
             write(&out.join(PREAMBLE), &p.preamble, own)?;
             write_body_files(&out, &p, own)?;
+            let classes_mount = crate::classes::mount_quiet(state, &fresh, Some(commit)).await?;
             let spec = RunSpec::tex(
                 &image,
                 &state.cfg.run_user,
@@ -382,6 +386,7 @@ async fn run(
                     Mount::ro(state.cfg.host_doc_dir(&doc.id, "boards/snap"), WORKDIR),
                     Mount::rw(state.cfg.host_doc_dir(&doc.id, "boards/out"), BUILDDIR),
                     crate::volumes::mount(state, &doc.id)?,
+                    classes_mount,
                 ],
                 command(fresh.engine(), shell_escape),
             );
@@ -583,6 +588,7 @@ async fn start_spare(
         .context("running mkfifo")?;
     anyhow::ensure!(st.success(), "mkfifo failed");
     own.apply(&pipe);
+    let classes_mount = crate::classes::mount_quiet(state, doc, Some(commit)).await?;
     let mut spec = RunSpec::tex(
         image,
         &state.cfg.run_user,
@@ -591,6 +597,7 @@ async fn start_spare(
             Mount::ro(state.cfg.host_doc_dir(&doc.id, "boards/warm/src"), WORKDIR),
             Mount::rw(state.cfg.host_doc_dir(&doc.id, "boards/warm/out"), BUILDDIR),
             crate::volumes::mount(state, &doc.id)?,
+            classes_mount,
         ],
         command(doc.engine(), shell_escape),
     );

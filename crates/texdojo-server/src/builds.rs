@@ -177,11 +177,16 @@ async fn run_build(
             }
         }
     };
+    let (classes_mount, _) = crate::classes::mount_for(state, &fresh, Some(commit), |n| {
+        send_log(tx, Stream::Stderr, n)
+    })
+    .await?;
     let mounts = || -> Result<Vec<Mount>> {
         Ok(vec![
             Mount::ro(state.cfg.host_doc_dir(&doc.id, "snap"), WORKDIR),
             Mount::rw(state.cfg.host_doc_dir(&doc.id, "build"), BUILDDIR),
             crate::volumes::mount(state, &doc.id)?,
+            classes_mount.clone(),
         ])
     };
     let result = if snippet_mode {
@@ -403,6 +408,7 @@ pub async fn exec(state: SharedState, doc: DocRow, cmd: Vec<String>) -> ApiResul
                 gitrepo::export(repo, commit, &snap, own)
             })
             .await?;
+            let classes_mount = crate::classes::mount_quiet(&state, &doc, Some(commit)).await?;
             let _permit = state.slots.acquire().await?;
             let spec = RunSpec::tex(
                 &image,
@@ -412,6 +418,7 @@ pub async fn exec(state: SharedState, doc: DocRow, cmd: Vec<String>) -> ApiResul
                     Mount::ro(state.cfg.host_doc_dir(&doc.id, "snap"), WORKDIR),
                     Mount::rw(state.cfg.host_doc_dir(&doc.id, "build"), BUILDDIR),
                     crate::volumes::mount(&state, &doc.id)?,
+                    classes_mount,
                 ],
                 cmd,
             );

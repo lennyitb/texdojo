@@ -1,0 +1,21 @@
+% Specimen: a bibliography. BibTeX with every common entry type, many citation forms.
+\usepackage{url}
+\title{Sources on Heat Conduction Measurements}
+\author{Ada Example}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\section{Citations}
+Books \cite{carslaw1959,incropera2007,fourier1822}, articles
+\cite{angstrom1861,smith2019,lee2021,okafor2018}, conference papers
+\cite{garcia2020,novak2017}, reports \cite{nist-tn,lab-manual}, theses
+\cite{tanaka2015,mueller2012}, chapters \cite{rossi2016} and other sources
+\cite{dataset2022,software2023} all appear below. A range of citations at once:
+\cite{carslaw1959,smith2019,garcia2020,nist-tn,tanaka2015,dataset2022}.
+\SpecimenPara{3}
+Every entry in the file is listed, cited or not.\nocite{*}
+
+\bibliographystyle{plain}
+\bibliography{specimens}
+\end{document}

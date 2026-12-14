@@ -220,6 +220,72 @@ pub fn definitions() -> Vec<Value> {
             }, "required": ["document"]},
             "annotations": ro,
         }),
+        json!({
+            "name": "list_classes",
+            "title": "List document classes",
+            "description": "Lists the owner's document classes (class documents): name, head, releases, GitHub link, variants, specimens and the documents that use each. A class document is edited with the file tools like any document; its .cls is what other documents load.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "create_class",
+            "title": "Create a document class",
+            "description": "Creates a class document NAME with NAME.cls, test.tex, texdojo.toml ([class] options, specimens) and CLASS.md. Read CLASS.md before changing the class.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string", "description": "Class name, 1-40 of a-z, 0-9, -; becomes NAME.cls and the document's slug."},
+                "from": {"type": "string", "description": "article (default: a working article-based skeleton with one/two-column options), blank, or an existing class to copy."},
+                "github": {"type": "boolean", "description": "Also create a private GitHub repo and keep it in sync (needs the server's GitHub token)."}
+            }, "required": ["name"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true},
+        }),
+        json!({
+            "name": "compile_specimens",
+            "title": "Compile class specimens",
+            "description": "Builds sample documents (specimens: two-column-paper, lab-report, math, floats, bibliography, front-matter, lists-code, stress, or any document's slug) with a class, for one or more variants, and reports pages, errors (as file:line in the class), warnings and overfull/underfull boxes. Look at pages with view_specimen.",
+            "inputSchema": {"type": "object", "properties": {
+                "class": {"type": "string", "description": "The class name."},
+                "specimens": {"type": "array", "items": {"type": "string"}, "description": "Default: the class's own list from [class] specimens."},
+                "variants": {"type": "array", "items": {"type": "string"}, "description": "base (default), option-set or .variants/ patch names, or all."}
+            }, "required": ["class"]},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
+        }),
+        json!({
+            "name": "view_specimen",
+            "title": "View a specimen page",
+            "description": "Shows one page of a built specimen as an image.",
+            "inputSchema": {"type": "object", "properties": {
+                "class": {"type": "string"},
+                "specimen": {"type": "string"},
+                "variant": {"type": "string", "description": "Default base."},
+                "page": {"type": "integer", "description": "From 1."},
+                "dpi": {"type": "integer", "description": "50-200, default 110."}
+            }, "required": ["class", "specimen"]},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "set_document_class",
+            "title": "Use a class in a document",
+            "description": "Makes a document use a class: writes [classes] NAME = REF in its texdojo.toml, pins the commit in texdojo.lock and, when documentclass is set, points the main file's \\documentclass at it. REF is main (pinned to today's commit; moves only on update), a release tag like v1.2, a commit, or live (always the newest, no pin).",
+            "inputSchema": {"type": "object", "properties": {
+                "document": doc_prop(),
+                "class": {"type": "string"},
+                "ref": {"type": "string", "description": "main (default), vX.Y, a commit, or live."},
+                "documentclass": {"type": "boolean", "description": "Also change \\documentclass in the main file. Default true."},
+                "update": {"type": "boolean", "description": "Instead: move the document's existing pin for this class to the newest commit of its ref."}
+            }, "required": ["document", "class"]},
+            "annotations": write,
+        }),
+        json!({
+            "name": "release_class",
+            "title": "Ask to release a class",
+            "description": "Asks the owner to tag a release (vX.Y) of a class at its head or a commit. The owner approves it in the editor; documents can then pin it.",
+            "inputSchema": {"type": "object", "properties": {
+                "class": {"type": "string"},
+                "version": {"type": "string", "description": "e.g. 1.2"},
+                "note": {"type": "string", "description": "What changed, for the owner."}
+            }, "required": ["class", "version"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+        }),
     ]
 }
 
@@ -259,6 +325,12 @@ pub async fn call(state: &SharedState, caller: &Caller, name: &str, args: &Value
         "promote_snippet" => promote_snippet(state, caller, args).await,
         "history" => history(state, caller, args).await,
         "diff" => diff(state, caller, args).await,
+        "list_classes" => list_classes(state, caller).await,
+        "create_class" => create_class(state, caller, args).await,
+        "compile_specimens" => compile_specimens(state, caller, args).await,
+        "view_specimen" => view_specimen(state, caller, args).await,
+        "set_document_class" => set_document_class(state, caller, args).await,
+        "release_class" => release_class(state, caller, args).await,
         _ => Err(AppError::new(StatusCode::BAD_REQUEST, "unknown tool")),
     };
     r.unwrap_or_else(|e| ToolResult::error(e.message().to_string()))
@@ -1344,6 +1416,297 @@ async fn promote_snippet(
     )))
 }
 
+// ---------------------------------------------------------------- document classes
+
+fn strings(args: &Value, k: &str) -> Vec<String> {
+    match args.get(k) {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) => s
+            .split(',')
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn class_summary(c: &texdojo_api::ClassInfo) -> String {
+    let mut t = format!(
+        "{} (head {}{})",
+        c.name,
+        c.head.as_deref().map(docs::short).unwrap_or("none"),
+        c.releases
+            .first()
+            .map(|r| format!(", latest release {r}"))
+            .unwrap_or_default()
+    );
+    if let Some(g) = &c.github {
+        t.push_str(&format!("\n  GitHub {} ({})", g.repo, g.state));
+    }
+    if !c.variants.is_empty() {
+        let v: Vec<String> = c.variants.iter().map(|v| v.name.clone()).collect();
+        t.push_str(&format!("\n  variants: {}", v.join(", ")));
+    }
+    t.push_str(&format!("\n  specimens: {}", c.specimens.join(", ")));
+    if !c.used_by.is_empty() {
+        let u: Vec<String> = c
+            .used_by
+            .iter()
+            .map(|u| format!("{} ({})", u.slug, u.r#ref))
+            .collect();
+        t.push_str(&format!("\n  used by: {}", u.join(", ")));
+    }
+    t
+}
+
+async fn list_classes(state: &SharedState, caller: &Caller) -> ApiResult<ToolResult> {
+    let mut all = crate::classes::list(state).await?;
+    all.retain(|i| {
+        caller
+            .documents
+            .iter()
+            .any(|d| d == "*" || d == &i.document_id || d == &i.name)
+    });
+    if all.is_empty() {
+        return Ok(ToolResult::text(
+            "No class documents yet. create_class makes one.",
+        ));
+    }
+    Ok(ToolResult::text(
+        all.iter().map(class_summary).collect::<Vec<_>>().join("\n"),
+    ))
+}
+
+async fn create_class(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<ToolResult> {
+    let owner = auth::owner(state).await;
+    let req = texdojo_api::CreateClass {
+        name: need(args, "name")?.to_string(),
+        title: None,
+        from: arg(args, "from")
+            .map(str::to_string)
+            .filter(|s| !s.is_empty()),
+        github: args.get("github").and_then(Value::as_bool).unwrap_or(false),
+    };
+    if let Some(f) = &req.from {
+        if f != "article" && f != "blank" {
+            crate::classes::routes::load_class(state, caller, f).await?;
+        }
+    }
+    let info = crate::classes::routes::create_class(state, &owner, &req).await?;
+    if !caller
+        .documents
+        .iter()
+        .any(|d| d == "*" || d == &info.document_id)
+    {
+        let mut scope = caller.documents.clone();
+        scope.push(info.document_id.clone());
+        db::set_identity_documents(&state.db, &caller.id, &scope).await?;
+    }
+    Ok(ToolResult::text(format!(
+        "Created class document {}. Read its CLASS.md, edit {}.cls with the file tools, then compile_specimens.\n{}",
+        info.name,
+        info.name,
+        class_summary(&info)
+    )))
+}
+
+fn problem_lines(kind: &str, ps: &[texdojo_api::SpecimenProblem], most: usize, out: &mut String) {
+    for p in ps.iter().take(most) {
+        out.push_str(&format!(
+            "    {kind}{}{}: {}\n",
+            p.at.as_deref().map(|a| format!(" {a}")).unwrap_or_default(),
+            p.page.map(|n| format!(" (page {n})")).unwrap_or_default(),
+            p.message
+        ));
+    }
+    if ps.len() > most {
+        out.push_str(&format!("    … and {} more {kind}s\n", ps.len() - most));
+    }
+}
+
+async fn compile_specimens(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ApiResult<ToolResult> {
+    let class = crate::classes::routes::load_class(state, caller, need(args, "class")?).await?;
+    crate::api::require_image(state).await?;
+    let req = texdojo_api::SpecimenBuildRequest {
+        specimens: strings(args, "specimens"),
+        variants: strings(args, "variants"),
+        commit: None,
+    };
+    let rs = crate::classes::specimens::build(state, &class, &req)
+        .await
+        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let mut out = String::new();
+    let mut failed = 0;
+    for r in &rs {
+        if !r.ok {
+            failed += 1;
+        }
+        out.push_str(&format!(
+            "{} [{}]: {}, {} page{}, {:.1} s, {} error{}, {} warning{}, {} bad box{}\n",
+            r.specimen,
+            r.variant,
+            if r.ok { "ok" } else { "FAILED" },
+            r.pages,
+            if r.pages == 1 { "" } else { "s" },
+            r.seconds,
+            r.errors.len(),
+            if r.errors.len() == 1 { "" } else { "s" },
+            r.warnings.len(),
+            if r.warnings.len() == 1 { "" } else { "s" },
+            r.boxes.len(),
+            if r.boxes.len() == 1 { "" } else { "es" },
+        ));
+        problem_lines("error", &r.errors, 8, &mut out);
+        problem_lines("warning", &r.warnings, 4, &mut out);
+        problem_lines("box", &r.boxes, 3, &mut out);
+    }
+    let head = format!(
+        "Built {} specimen{} of {} at {}{}.\n",
+        rs.len(),
+        if rs.len() == 1 { "" } else { "s" },
+        class.slug,
+        rs.first().map(|r| docs::short(&r.commit)).unwrap_or(""),
+        if failed > 0 {
+            format!(", {failed} failed")
+        } else {
+            String::new()
+        }
+    );
+    Ok(ToolResult::text(clip(&format!("{head}{out}"))))
+}
+
+async fn view_specimen(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ApiResult<ToolResult> {
+    let name = need(args, "class")?;
+    let class = crate::classes::routes::load_class(state, caller, name).await?;
+    let specimen = need(args, "specimen")?;
+    let variant = arg(args, "variant")
+        .filter(|v| !v.is_empty())
+        .unwrap_or("base");
+    let page = num(args, "page").unwrap_or(1).max(1);
+    let dpi = num(args, "dpi").unwrap_or(110).clamp(50, 200);
+    let Some(r) = crate::classes::specimens::results(state, &class.id)
+        .into_iter()
+        .find(|r| r.specimen == specimen && r.variant == variant)
+    else {
+        return Ok(ToolResult::error(format!(
+            "{specimen} [{variant}] has not been built; run compile_specimens first"
+        )));
+    };
+    if r.pages == 0 {
+        return Ok(ToolResult::error(format!(
+            "{specimen} [{variant}] made no pages"
+        )));
+    }
+    if page > r.pages as i64 {
+        return Ok(ToolResult::error(format!(
+            "{specimen} has {} pages",
+            r.pages
+        )));
+    }
+    let path = crate::classes::specimens::pdf_path(state, &class.id, variant, specimen)
+        .ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, "invalid specimen or variant"))?;
+    let pdf = tokio::fs::read(&path)
+        .await
+        .map_err(|_| AppError::new(StatusCode::NOT_FOUND, "not built yet"))?;
+    let w = work(state, caller, name).await?;
+    let png = match render(state, &w, pdf, page, dpi).await? {
+        Ok(p) => p,
+        Err(m) => return Ok(ToolResult::error(m)),
+    };
+    Ok(ToolResult {
+        content: vec![
+            json!({
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(&png),
+                "mimeType": "image/png",
+            }),
+            json!({"type": "text", "text": format!(
+                "{specimen} [{variant}] page {page} of {}, class {} at {}.",
+                r.pages, class.slug, docs::short(&r.commit)
+            )}),
+        ],
+        is_error: false,
+    })
+}
+
+async fn set_document_class(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ApiResult<ToolResult> {
+    let doc = docs::load(state, caller, need(args, "document")?).await?;
+    let class = need(args, "class")?.to_string();
+    let author = caller.author(state, None);
+    let bad = |e: anyhow::Error| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}"));
+    if args.get("update").and_then(Value::as_bool).unwrap_or(false) {
+        crate::classes::update_locks(state, &doc, author, &caller.name, Some(&class))
+            .await
+            .map_err(bad)?;
+    } else {
+        let r = arg(args, "ref").filter(|r| !r.is_empty()).unwrap_or("main");
+        let dc = args
+            .get("documentclass")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        crate::classes::set_class(state, &doc, author, &caller.name, &class, r, dc)
+            .await
+            .map_err(bad)?;
+    }
+    let doc = db::get_document(&state.db, &doc.id).await?.unwrap_or(doc);
+    let cs = crate::classes::doc_classes(state, &doc).await?;
+    let lines: Vec<String> = cs
+        .iter()
+        .map(|c| {
+            format!(
+                "{} = {}{}",
+                c.name,
+                c.r#ref,
+                c.commit
+                    .as_deref()
+                    .map(|x| format!(" (pinned {})", docs::short(x)))
+                    .unwrap_or_default()
+            )
+        })
+        .collect();
+    Ok(ToolResult::text(format!(
+        "{} now uses: {}. compile builds it with the class mounted at /classes.",
+        doc.slug,
+        lines.join(", ")
+    )))
+}
+
+async fn release_class(
+    state: &SharedState,
+    caller: &Caller,
+    args: &Value,
+) -> ApiResult<ToolResult> {
+    let class = crate::classes::routes::load_class(state, caller, need(args, "class")?).await?;
+    let req = texdojo_api::ReleaseClass {
+        version: need(args, "version")?.to_string(),
+        commit: None,
+        note: arg(args, "note").map(str::to_string),
+    };
+    crate::classes::routes::request_release(state, caller, &class, &req).await?;
+    Ok(ToolResult::text(format!(
+        "Asked the owner to release {} v{} at {}. They approve it in the editor.",
+        class.slug,
+        req.version.trim().trim_start_matches('v'),
+        class.head.as_deref().map(docs::short).unwrap_or("its head")
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1383,6 +1746,6 @@ mod tests {
     fn tool_names() {
         assert!(exists("shell"));
         assert!(!exists("rm_rf"));
-        assert_eq!(definitions().len(), 13);
+        assert_eq!(definitions().len(), 19);
     }
 }

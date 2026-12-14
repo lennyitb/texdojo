@@ -194,6 +194,7 @@ pub fn router(state: SharedState) -> Router {
             post(agent::routes::turn_reviewed),
         )
         .merge(crate::mcp::owner_routes())
+        .merge(crate::classes::routes::routes())
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_bytes))
         .layer(middleware::from_fn_with_state(
             state.clone(),

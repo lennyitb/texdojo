@@ -1,0 +1,34 @@
+% Specimen: stress. Long words and URLs, unbreakable inline material, footnotes near
+% page breaks, and short last lines, to show overfull boxes, widows and orphans.
+\usepackage{amsmath}
+\usepackage{url}
+\title{Stress Test}
+\author{Eli Template}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\section{Long words}
+Pneumonoultramicroscopicsilicovolcanoconiosis and
+Donaudampfschifffahrtsgesellschaftskapit{\"a}n are hard to break, and
+\texttt{thermal\_conductivity\_guarded\_heater\_calibration\_coefficient} cannot be broken at all.
+An unbreakable formula: $k_{\text{guarded}} = P_{\text{heater}}/\bigl(A_{\text{rod}}\,|\nabla T|_{\text{fitted}}\bigr)$
+sits in the middle of a line.
+A long address: \url{https://www.example.edu/departments/physics/teaching/laboratories/second-year/thermal-conductivity/guarded-heater/apparatus-notes.pdf}.
+
+\section{Paragraph shapes}
+\SpecimenPara{1}
+\SpecimenPara{2}
+Short.
+
+\SpecimenPara{3}
+\SpecimenPara{4}\footnote{\SpecimenPara{12}}
+\SpecimenPara{5}
+\SpecimenPara{6}\footnote{A second footnote, placed so it may fall near a column or page break.}
+\SpecimenPara{7}
+\SpecimenPara{8}
+\SpecimenPara{9}
+\SpecimenPara{10}
+\SpecimenPara{11}
+End.
+\end{document}

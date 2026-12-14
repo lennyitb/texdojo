@@ -33,6 +33,7 @@ texdojo build                   # push, compile, download the PDF
 - [Agents](docs/agents.md): identities, SSH sessions, review, packages, shell escape
 - [MCP](docs/mcp.md): use TeX dojo from claude.ai, Claude Desktop and Claude Code
 - [Snippet boards](docs/boards.md): try variants of a figure next to the document
+- [Document classes](docs/classes.md): write a class, try it on sample documents, sync it with GitHub, pin it in documents
 - [VS Code](docs/vscode.md): the CLI as a LaTeX Workshop recipe
 - [HTTP API](docs/api.md)
 

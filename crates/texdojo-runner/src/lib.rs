@@ -287,6 +287,18 @@ impl RunSpec {
             "SOURCE_DATE_EPOCH=0".into(),
             "max_print_line=10000".into(),
         ];
+        // Class documents mounted at /classes/<name>: TeX searches the document first,
+        // then the classes, then TeX Live (the trailing colon).
+        if self
+            .mounts
+            .iter()
+            .any(|m| m.target == texdojo_api::CLASSES_DIR)
+        {
+            let path = format!(".:{}//:", texdojo_api::CLASSES_DIR);
+            for var in ["TEXINPUTS", "BSTINPUTS", "LUAINPUTS"] {
+                env.push(format!("{var}={path}"));
+            }
+        }
         env.extend(self.env.iter().cloned());
         let mut labels = HashMap::from([("texdojo".to_string(), self.label.clone())]);
         labels.extend(self.labels.iter().cloned());

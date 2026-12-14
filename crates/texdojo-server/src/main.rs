@@ -6,6 +6,7 @@ mod auth;
 mod backup;
 mod boards;
 mod builds;
+mod classes;
 mod config;
 mod db;
 mod docs;
@@ -232,6 +233,9 @@ async fn main() -> Result<()> {
     tokio::spawn(layers::sweeper(state.clone()));
     tokio::spawn(agent::runs::sweeper(state.clone()));
     tokio::spawn(volumes::sweeper(state.clone()));
+    tokio::spawn(classes::sweeper(state.clone()));
+    tokio::spawn(classes::github::worker(state.clone()));
+    tokio::spawn(classes::github::migrate_baked(state.clone()));
     if state.cfg.ssh_listen.is_some() {
         let st = state.clone();
         tokio::spawn(async move {

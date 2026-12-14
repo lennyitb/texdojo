@@ -82,6 +82,8 @@ pub struct Document {
 pub const KIND_DOCUMENT: &str = "document";
 /// A snippet document: a list of `\snippet{title}` blocks, each built as its own small page.
 pub const KIND_SNIPPETS: &str = "snippets";
+/// A class document: a LaTeX class (`.cls` and helper files) with its own specimens.
+pub const KIND_CLASS: &str = "class";
 
 fn default_kind() -> String {
     KIND_DOCUMENT.into()
@@ -1303,4 +1305,226 @@ mod tests {
             }
         ));
     }
+}
+
+// ---------------------------------------------------------------------------- classes
+
+/// Where a document's classes are mounted in its containers: `/classes/<name>`.
+pub const CLASSES_DIR: &str = "/classes";
+/// The lock file next to `texdojo.toml`: the commit each class resolved to.
+pub const LOCK_FILE: &str = "texdojo.lock";
+/// A ref that follows the class document's main line without a lock (a dev link).
+pub const LIVE_REF: &str = "live";
+
+/// A class document as the Document classes explorer shows it: `GET /classes`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClassInfo {
+    /// The class name: the class document's short name (`twocol` for twocol.cls).
+    pub name: String,
+    pub document_id: String,
+    pub title: String,
+    /// Main-line commit.
+    pub head: Option<String>,
+    pub updated_at: String,
+    /// Release tags (`v1.2`), newest first.
+    pub releases: Vec<String>,
+    /// The GitHub link, when there is one.
+    pub github: Option<GithubLink>,
+    /// Documents that list this class in `[classes]`.
+    pub used_by: Vec<ClassUse>,
+    /// Specimens this class builds, in order.
+    pub specimens: Vec<String>,
+    /// Option-set variants from `[class] options`, and patch variants from `.variants/`.
+    pub variants: Vec<ClassVariant>,
+    /// Release requests from agents, waiting for the owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub release_requests: Vec<ReleaseRequest>,
+}
+
+/// A document that uses a class.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClassUse {
+    pub document_id: String,
+    pub slug: String,
+    pub title: String,
+    /// The ref in its `[classes]` entry.
+    pub r#ref: String,
+    /// The commit its lock pins; `None` for `live` or before it is locked.
+    pub commit: Option<String>,
+}
+
+/// One variant of a class: an option set (`draft,10pt`) or a patch file loaded after
+/// the class (`.variants/<name>.tex`). The base variant is named `base`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClassVariant {
+    pub name: String,
+    /// `base`, `options` or `patch`.
+    pub kind: String,
+    /// Class options, for `options` variants.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub options: String,
+    /// `.variants/<name>.tex`, for `patch` variants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// A class document's GitHub remote and how far apart they are.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GithubLink {
+    /// `owner/name`.
+    pub repo: String,
+    pub url: String,
+    /// `in_sync`, `ahead`, `behind`, `diverged`, `conflict`, `error` or `syncing`.
+    pub state: String,
+    /// Whether the server can push (it has a GitHub token).
+    pub can_push: bool,
+    pub last_sync: Option<String>,
+    /// The last error, or what a conflict touched.
+    pub detail: Option<String>,
+}
+
+/// An agent asking the owner to tag a release.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReleaseRequest {
+    pub id: String,
+    pub version: String,
+    pub commit: String,
+    pub requested_by: String,
+    pub note: String,
+    pub created_at: String,
+}
+
+/// `POST /classes`: a new class document.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CreateClass {
+    /// Class name: 1-40 of a-z, 0-9 and `-`; also the document's short name.
+    pub name: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// `article` (default), `blank`, or another class document's name to copy.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Also create a private GitHub repo and link it.
+    #[serde(default)]
+    pub github: bool,
+}
+
+/// `POST /classes/link`: import an existing class repo (GitHub or any git URL) and link it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LinkClass {
+    pub url: String,
+    /// Class name; the repo's name when left out.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// `POST /classes/{name}/github`: create a repo for the class or link an existing one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GithubRequest {
+    /// `owner/name` or a URL of an existing repo; left out, a new private repo is made.
+    #[serde(default)]
+    pub repo: Option<String>,
+}
+
+/// `POST /classes/{name}/github/resolve`: settle a conflict with GitHub.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GithubResolve {
+    /// `ours` (keep TeX dojo's files), `theirs` (take GitHub's), or `markers` (merge
+    /// with conflict markers to fix in the editor).
+    pub take: String,
+}
+
+/// `POST /classes/{name}/release`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReleaseClass {
+    /// `1.2` or `v1.2`; the tag is always `v` + the version.
+    pub version: String,
+    /// Commit to tag; the head when left out.
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A document's class entries with what they resolve to: `GET /documents/{id}/classes`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DocClass {
+    pub name: String,
+    pub r#ref: String,
+    /// The locked commit; `None` for `live`.
+    pub commit: Option<String>,
+    /// The newest commit of the ref now.
+    pub latest: Option<String>,
+    /// The class document exists.
+    pub found: bool,
+}
+
+/// `POST /documents/{id}/classes`: use a class (writes `texdojo.toml` and `texdojo.lock`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SetClass {
+    pub name: String,
+    /// `main` when left out.
+    #[serde(default)]
+    pub r#ref: Option<String>,
+    /// Also point `\documentclass` in the main file at it.
+    #[serde(default)]
+    pub documentclass: bool,
+}
+
+/// `POST /documents/{id}/classes/update`: move locks to the newest commit of their refs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateClasses {
+    /// Only this class; all when left out.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// A specimen on the shelf: `GET /specimens`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpecimenInfo {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    /// `builtin`, or `document` for a document used as a specimen.
+    pub source: String,
+}
+
+/// `POST /classes/{name}/specimens/build`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpecimenBuildRequest {
+    /// Specimens to build; the class's own list when empty.
+    #[serde(default)]
+    pub specimens: Vec<String>,
+    /// Variants to build; `base` only when empty. `all` builds every variant.
+    #[serde(default)]
+    pub variants: Vec<String>,
+    /// Commit of the class document; its head when left out.
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+/// The result of one specimen build.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpecimenResult {
+    pub specimen: String,
+    pub variant: String,
+    pub commit: String,
+    pub ok: bool,
+    pub pages: u32,
+    pub seconds: f64,
+    pub errors: Vec<SpecimenProblem>,
+    pub warnings: Vec<SpecimenProblem>,
+    /// Overfull and underfull boxes.
+    pub boxes: Vec<SpecimenProblem>,
+    pub built_at: String,
+}
+
+/// An error, warning or bad box from a specimen's log.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpecimenProblem {
+    /// The page it was on, when the log tells.
+    pub page: Option<u32>,
+    /// `file:line` in the class document (`twocol.cls:120`) or the specimen.
+    pub at: Option<String>,
+    pub message: String,
 }

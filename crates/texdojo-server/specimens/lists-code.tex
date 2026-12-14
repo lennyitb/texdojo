@@ -1,0 +1,62 @@
+% Specimen: lists, code and verbatim. Nested lists, description lists, code listings,
+% inline code and long URLs.
+\usepackage{listings}
+\usepackage{url}
+\title{Running the Logger}
+\author{Ben Sample}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\section{Lists}
+\begin{itemize}
+  \item Before a run
+  \begin{itemize}
+    \item check every thermocouple against the ice bath;
+    \item confirm the guard tracks the main heater
+    \begin{itemize}
+      \item within 0.1\,K at the clamp;
+      \item within 0.2\,K at the far end.
+    \end{itemize}
+  \end{itemize}
+  \item During a run, do not touch the rod.
+\end{itemize}
+\begin{enumerate}
+  \item Start the logger.
+  \item Wait for five steady minutes.
+  \begin{enumerate}
+    \item If a reading jumps, re-seat its junction.
+    \item If the bath runs low, top it up and restart the clock.
+  \end{enumerate}
+  \item Save the file.
+\end{enumerate}
+\begin{description}
+  \item[Guard heater] A second heater around the first, held at the same temperature.
+  \item[Steady state] Every reading within 0.1\,K for five minutes.
+  \item[Excess] How much better the rod seems to conduct without the guard.
+\end{description}
+
+\section{Code}
+The logger is a short script; its main loop is below, and \texttt{read\_channels()}
+returns one reading per thermocouple.
+\begin{lstlisting}[language=Python, basicstyle=\ttfamily\small]
+import time
+
+def steady(history, tolerance=0.1, window=30):
+    recent = history[-window:]
+    return len(recent) == window and max(recent) - min(recent) < tolerance
+
+while True:
+    readings = read_channels()
+    log.append(readings)
+    if all(steady(h) for h in zip(*log)):
+        break
+    time.sleep(10)
+\end{lstlisting}
+And the same in verbatim:
+\begin{verbatim}
+$ logger --channels 1-5 --interval 10 --out run-07.csv
+\end{verbatim}
+The data live at \url{https://data.example.edu/physics/lab8/thermal-conductivity/runs/2026-12-14/guarded/run-07.csv}.
+\SpecimenPara{9}
+\end{document}

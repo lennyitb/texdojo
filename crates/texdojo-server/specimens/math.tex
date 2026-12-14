@@ -1,0 +1,97 @@
+% Specimen: math-heavy text. Theorems and proofs, align, cases, matrices, long
+% equations that won't fit a column, numbering, and inline math in running text.
+\usepackage{amsmath,amssymb,amsthm}
+\ifdefined\theorem\else\newtheorem{theorem}{Theorem}\fi
+\ifdefined\lemma\else\newtheorem{lemma}[theorem]{Lemma}\fi
+\ifdefined\definition\else\theoremstyle{definition}\newtheorem{definition}[theorem]{Definition}\fi
+\title{Heat Flow in a Finite Rod}
+\author{Ben Sample}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\section{The problem}
+Let $u(x,t)$ be the temperature of a rod of length $L$ with diffusivity $\alpha>0$.
+For $0<x<L$ and $t>0$ it satisfies
+\begin{equation}
+  \frac{\partial u}{\partial t} = \alpha \frac{\partial^2 u}{\partial x^2},
+  \qquad u(0,t) = T_h,\quad u(L,t) = T_c,\quad u(x,0) = f(x).
+  \label{eq:heat}
+\end{equation}
+
+\begin{definition}
+The \emph{steady state} of \eqref{eq:heat} is the solution $u_\infty(x)$ of
+$u'' = 0$ with the same boundary values, namely $u_\infty(x) = T_h + (T_c - T_h)\,x/L$.
+\end{definition}
+
+\begin{lemma}\label{lem:transient}
+The transient $v = u - u_\infty$ satisfies \eqref{eq:heat} with zero boundary values and
+$v(x,0) = f(x) - u_\infty(x)$.
+\end{lemma}
+\begin{proof}
+Both $u$ and $u_\infty$ satisfy the equation, which is linear, and they share their
+boundary values. \qedhere
+\end{proof}
+
+\begin{theorem}
+The solution of \eqref{eq:heat} is
+\begin{equation}
+  u(x,t) = u_\infty(x) + \sum_{n=1}^{\infty} b_n
+     \exp\!\left(-\frac{n^2\pi^2\alpha t}{L^2}\right) \sin\frac{n\pi x}{L},
+  \qquad b_n = \frac{2}{L}\int_0^L \bigl(f(x) - u_\infty(x)\bigr)\sin\frac{n\pi x}{L}\,dx .
+\end{equation}
+\end{theorem}
+\begin{proof}
+By Lemma~\ref{lem:transient} it is enough to solve for $v$. Separating variables,
+$v = X(x)\,\Theta(t)$ gives
+\begin{align}
+  X'' + \lambda X &= 0, & X(0) &= X(L) = 0, \\
+  \Theta' + \alpha\lambda\Theta &= 0,
+\end{align}
+so $\lambda_n = (n\pi/L)^2$ and the series follows from the completeness of
+$\{\sin(n\pi x/L)\}$ in $L^2(0,L)$.
+\end{proof}
+
+\section{A long equation}
+The energy balance for a rod that also loses heat from its surface at rate $h$ to
+surroundings at $T_\infty$ cannot be set on one line of a narrow column:
+\begin{multline}
+  \rho c_p A \frac{\partial u}{\partial t}
+  = k A \frac{\partial^2 u}{\partial x^2}
+  - h p \bigl(u - T_\infty\bigr)
+  - \varepsilon \sigma p \bigl(u^4 - T_\infty^4\bigr) \\
+  + q_{\text{guard}}(x,t) - q_{\text{clamp}}\,\delta(x - x_c)
+  + \sum_{i=1}^{5} q_{\text{tc},i}\,\delta(x - x_i).
+\end{multline}
+
+\section{Matrices and cases}
+Discretising on $N$ interior points with spacing $\Delta x$ gives $\dot{\mathbf u} = \mathbf K \mathbf u + \mathbf b$ with
+\[
+  \mathbf K = \frac{\alpha}{\Delta x^2}
+  \begin{pmatrix}
+    -2 & 1 & & & \\
+    1 & -2 & 1 & & \\
+    & \ddots & \ddots & \ddots & \\
+    & & 1 & -2 & 1 \\
+    & & & 1 & -2
+  \end{pmatrix},
+  \qquad
+  b_i = \begin{cases}
+    \alpha T_h/\Delta x^2, & i = 1,\\
+    \alpha T_c/\Delta x^2, & i = N,\\
+    0, & \text{otherwise.}
+  \end{cases}
+\]
+The explicit scheme is stable when $\alpha\,\Delta t/\Delta x^2 \le \tfrac12$, since the
+eigenvalues of $\mathbf K$ are $-\tfrac{4\alpha}{\Delta x^2}\sin^2\frac{j\pi}{2(N+1)}$ for
+$j = 1,\dots,N$ and therefore lie in $\bigl(-4\alpha/\Delta x^2, 0\bigr)$.
+
+\section{Inline math in running text}
+With $k\approx 394\,\mathrm{W\,m^{-1}\,K^{-1}}$, $\rho\approx 8.96\times10^{3}\,\mathrm{kg\,m^{-3}}$
+and $c_p\approx 385\,\mathrm{J\,kg^{-1}\,K^{-1}}$ the diffusivity is
+$\alpha = k/(\rho c_p) \approx 1.14\times10^{-4}\,\mathrm{m^2\,s^{-1}}$, so the slowest mode of a
+$0.15\,\mathrm{m}$ rod decays with time constant $L^2/(\pi^2\alpha)\approx 20\,\mathrm{s}$;
+the slowest observed settling, about five minutes, is set by the heater and the clamps rather
+than the copper, for which $\sum_{n\ge2} e^{-n^2 t/\tau} < 10^{-3}$ once $t > \tau$.
+\SpecimenPara{10}
+\end{document}

@@ -74,11 +74,15 @@ pub struct DocRow {
     pub created_at: String,
     pub updated_at: String,
     pub archived: bool,
-    /// `document` or `snippets`, from the head's `texdojo.toml`.
+    /// `document` or `snippets`, from the head's `texdojo.toml`; `class` for class
+    /// documents, which stay class documents.
     pub kind: String,
 }
 
 impl DocRow {
+    pub fn is_class(&self) -> bool {
+        self.kind == texdojo_api::KIND_CLASS
+    }
     pub fn is_snippets(&self) -> bool {
         self.kind == texdojo_api::KIND_SNIPPETS
     }
@@ -220,7 +224,8 @@ pub async fn set_head(
 ) -> Result<()> {
     sqlx::query(
         "UPDATE documents SET head = ?, last_editor = ?, manifest_hash = ?, packages = ?,
-           shell_escape_requested = ?, kind = ?,
+           shell_escape_requested = ?,
+           kind = CASE WHEN kind = 'class' THEN kind ELSE ? END,
            shell_escape_approved = CASE WHEN ? THEN shell_escape_approved ELSE 0 END,
            updated_at = ?
          WHERE id = ?",
@@ -1019,4 +1024,163 @@ pub async fn commit_built(pool: &SqlitePool, doc: &str, commit: &str) -> Result<
             .fetch_one(pool)
             .await?;
     Ok(n > 0)
+}
+
+// ---------------------------------------------------------------------------- classes
+
+pub async fn set_kind(db: &SqlitePool, id: &str, kind: &str) -> Result<()> {
+    sqlx::query("UPDATE documents SET kind = ? WHERE id = ?")
+        .bind(kind)
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+#[allow(dead_code)]
+pub struct ClassRemoteRow {
+    pub document_id: String,
+    pub repo: String,
+    pub url: String,
+    pub branch: String,
+    pub state: String,
+    pub detail: Option<String>,
+    pub remote_head: Option<String>,
+    pub last_sync: Option<String>,
+    pub created_at: String,
+}
+
+pub async fn get_class_remote(db: &SqlitePool, doc: &str) -> Result<Option<ClassRemoteRow>> {
+    Ok(
+        sqlx::query_as("SELECT * FROM class_remotes WHERE document_id = ?")
+            .bind(doc)
+            .fetch_optional(db)
+            .await?,
+    )
+}
+
+pub async fn list_class_remotes(db: &SqlitePool) -> Result<Vec<ClassRemoteRow>> {
+    Ok(sqlx::query_as("SELECT * FROM class_remotes")
+        .fetch_all(db)
+        .await?)
+}
+
+pub async fn put_class_remote(
+    db: &SqlitePool,
+    doc: &str,
+    repo: &str,
+    url: &str,
+    branch: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO class_remotes (document_id, repo, url, branch, state, created_at) VALUES (?, ?, ?, ?, 'syncing', ?)
+         ON CONFLICT(document_id) DO UPDATE SET repo = excluded.repo, url = excluded.url,
+           branch = excluded.branch, state = 'syncing', detail = NULL, remote_head = NULL",
+    )
+    .bind(doc)
+    .bind(repo)
+    .bind(url)
+    .bind(branch)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_class_remote(db: &SqlitePool, doc: &str) -> Result<()> {
+    sqlx::query("DELETE FROM class_remotes WHERE document_id = ?")
+        .bind(doc)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_class_remote_state(
+    db: &SqlitePool,
+    doc: &str,
+    state: &str,
+    detail: Option<&str>,
+    remote_head: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE class_remotes SET state = ?, detail = ?, remote_head = COALESCE(?, remote_head),
+           last_sync = ? WHERE document_id = ?",
+    )
+    .bind(state)
+    .bind(detail)
+    .bind(remote_head)
+    .bind(now())
+    .bind(doc)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ReleaseRequestRow {
+    pub id: String,
+    pub document_id: String,
+    pub version: String,
+    pub commit_sha: String,
+    pub requested_by: String,
+    pub note: String,
+    pub created_at: String,
+}
+
+pub async fn add_release_request(db: &SqlitePool, r: &ReleaseRequestRow) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO release_requests (id, document_id, version, commit_sha, requested_by, note, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&r.id)
+    .bind(&r.document_id)
+    .bind(&r.version)
+    .bind(&r.commit_sha)
+    .bind(&r.requested_by)
+    .bind(&r.note)
+    .bind(&r.created_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub async fn release_requests(db: &SqlitePool, doc: &str) -> Result<Vec<ReleaseRequestRow>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM release_requests WHERE document_id = ? ORDER BY created_at DESC",
+    )
+    .bind(doc)
+    .fetch_all(db)
+    .await?)
+}
+
+pub async fn delete_release_request(db: &SqlitePool, doc: &str, id: &str) -> Result<bool> {
+    Ok(
+        sqlx::query("DELETE FROM release_requests WHERE document_id = ? AND id = ?")
+            .bind(doc)
+            .bind(id)
+            .execute(db)
+            .await?
+            .rows_affected()
+            > 0,
+    )
+}
+
+pub async fn task_done(db: &SqlitePool, name: &str) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar::<_, String>("SELECT done_at FROM server_tasks WHERE name = ?")
+            .bind(name)
+            .fetch_optional(db)
+            .await?
+            .is_some(),
+    )
+}
+
+pub async fn mark_task_done(db: &SqlitePool, name: &str) -> Result<()> {
+    sqlx::query("INSERT OR REPLACE INTO server_tasks (name, done_at) VALUES (?, ?)")
+        .bind(name)
+        .bind(now())
+        .execute(db)
+        .await?;
+    Ok(())
 }

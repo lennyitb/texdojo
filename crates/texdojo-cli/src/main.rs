@@ -240,6 +240,12 @@ enum Cmd {
         #[command(subcommand)]
         cmd: BoardCmd,
     },
+    /// Document classes: class documents, their specimens, GitHub links and the
+    /// documents that use them.
+    Class {
+        #[command(subcommand)]
+        cmd: Option<ClassCmd>,
+    },
     /// Session branches waiting for review.
     Review {
         #[command(subcommand)]
@@ -418,6 +424,61 @@ enum SessionCmd {
     },
     /// End a session: save, then merge (or flag for review).
     End { id: String },
+}
+
+#[derive(Subcommand)]
+enum ClassCmd {
+    /// List class documents.
+    Ls,
+    /// Make a class document (NAME.cls, test.tex, texdojo.toml, CLASS.md).
+    New {
+        name: String,
+        /// article (default), blank, or a class to copy.
+        #[arg(long)]
+        from: Option<String>,
+        /// Also make a private GitHub repo and keep it in sync.
+        #[arg(long)]
+        github: bool,
+    },
+    /// Import a class from a GitHub repo (owner/name or URL) and keep it in sync.
+    Link {
+        repo: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Build specimens of a class; --pdf DIR saves them.
+    Specimens {
+        name: String,
+        /// Specimens (default: the class's list).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Variants (default base; `all` for every one).
+        #[arg(long, value_delimiter = ',')]
+        variants: Vec<String>,
+        #[arg(long)]
+        pdf: Option<PathBuf>,
+    },
+    /// Make a document use a class (pins today's commit unless REF is live).
+    Use {
+        name: String,
+        #[arg(long = "ref")]
+        r#ref: Option<String>,
+        /// Leave \documentclass alone.
+        #[arg(long)]
+        keep_documentclass: bool,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Move a document's class pins to the newest commit of their refs.
+    Update {
+        name: Option<String>,
+        #[arg(long)]
+        doc: Option<String>,
+    },
+    /// Tag a release vX.Y of a class.
+    Release { name: String, version: String },
+    /// Sync a class with GitHub now.
+    Sync { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1194,6 +1255,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Cmd::Session { cmd } => session(&client(&cli)?, cmd).await,
         Cmd::Board { cmd } => board(&client(&cli)?, cmd).await,
+        Cmd::Class { cmd } => class(&client(&cli)?, cmd.as_ref().unwrap_or(&ClassCmd::Ls)).await,
         Cmd::Review { cmd } => review(&client(&cli)?, cmd.as_ref().unwrap_or(&ReviewCmd::Ls)).await,
         Cmd::Backup { cmd } => {
             let c = client(&cli)?;
@@ -2336,6 +2398,200 @@ fn exit_code(code: Option<i64>, timed_out: bool) -> ExitCode {
         Some(c) => ExitCode::from(c.clamp(0, 255) as u8),
         None => ExitCode::from(1),
     }
+}
+
+async fn class(c: &Client, cmd: &ClassCmd) -> Result<ExitCode> {
+    use texdojo_api::{
+        ClassInfo, CreateClass, DocClass, GithubLink, LinkClass, ReleaseClass, SetClass,
+        SpecimenBuildRequest, SpecimenResult, UpdateClasses,
+    };
+    let show = |i: &ClassInfo| {
+        let gh = i
+            .github
+            .as_ref()
+            .map(|g| format!("  github {} ({})", g.repo, g.state))
+            .unwrap_or_default();
+        let rel = i
+            .releases
+            .first()
+            .map(|r| format!("  {r}"))
+            .unwrap_or_default();
+        println!(
+            "{:<20} {}{rel}{gh}  used by {}",
+            i.name,
+            i.head.as_deref().map(short).unwrap_or("-"),
+            i.used_by.len()
+        );
+    };
+    let doc_list = |cs: &[DocClass]| {
+        for d in cs {
+            println!(
+                "{} = {}{}",
+                d.name,
+                d.r#ref,
+                d.commit
+                    .as_deref()
+                    .map(|x| format!(" ({})", short(x)))
+                    .unwrap_or_default()
+            );
+        }
+    };
+    match cmd {
+        ClassCmd::Ls => {
+            let all: Vec<ClassInfo> = c.get("/classes").await?;
+            if all.is_empty() {
+                println!("no classes; `texdojo class new NAME` makes one");
+            }
+            all.iter().for_each(show);
+        }
+        ClassCmd::New { name, from, github } => {
+            let i: ClassInfo = c
+                .send_json(
+                    Method::POST,
+                    "/classes",
+                    &CreateClass {
+                        name: name.clone(),
+                        title: None,
+                        from: from.clone(),
+                        github: *github,
+                    },
+                )
+                .await?;
+            show(&i);
+            if let Some(GithubLink {
+                detail: Some(d), ..
+            }) = &i.github
+            {
+                eprintln!("texdojo: GitHub: {d}");
+            }
+        }
+        ClassCmd::Link { repo, name } => {
+            let i: ClassInfo = c
+                .send_json(
+                    Method::POST,
+                    "/classes/link",
+                    &LinkClass {
+                        url: repo.clone(),
+                        name: name.clone(),
+                    },
+                )
+                .await?;
+            show(&i);
+        }
+        ClassCmd::Specimens {
+            name,
+            only,
+            variants,
+            pdf,
+        } => {
+            let rs: Vec<SpecimenResult> = c
+                .send_json(
+                    Method::POST,
+                    &format!("/classes/{}/specimens/build", enc(name)),
+                    &SpecimenBuildRequest {
+                        specimens: only.clone(),
+                        variants: variants.clone(),
+                        commit: None,
+                    },
+                )
+                .await?;
+            let mut failed = false;
+            for r in &rs {
+                failed |= !r.ok;
+                println!(
+                    "{:<18} {:<10} {:>6} {:>3} pp {:>5.1}s  {} errors, {} warnings, {} boxes",
+                    r.specimen,
+                    r.variant,
+                    if r.ok { "ok" } else { "FAILED" },
+                    r.pages,
+                    r.seconds,
+                    r.errors.len(),
+                    r.warnings.len(),
+                    r.boxes.len()
+                );
+                for e in &r.errors {
+                    println!("    {}: {}", e.at.as_deref().unwrap_or("?"), e.message);
+                }
+                if let Some(dir) = pdf {
+                    std::fs::create_dir_all(dir)?;
+                    if let Some(b) = c
+                        .get_bytes(&format!(
+                            "/classes/{}/specimens/{}/{}/pdf",
+                            enc(name),
+                            enc(&r.variant),
+                            enc(&r.specimen)
+                        ))
+                        .await?
+                    {
+                        std::fs::write(dir.join(format!("{}-{}.pdf", r.specimen, r.variant)), b)?;
+                    }
+                }
+            }
+            if failed {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        ClassCmd::Use {
+            name,
+            r#ref,
+            keep_documentclass,
+            doc,
+        } => {
+            let key = doc_key(c, doc.as_deref())?;
+            let cs: Vec<DocClass> = c
+                .send_json(
+                    Method::POST,
+                    &format!("/documents/{}/classes", enc(&key)),
+                    &SetClass {
+                        name: name.clone(),
+                        r#ref: r#ref.clone(),
+                        documentclass: !keep_documentclass,
+                    },
+                )
+                .await?;
+            doc_list(&cs);
+            eprintln!(
+                "texdojo: committed on the server; `texdojo pull` brings it into this folder"
+            );
+        }
+        ClassCmd::Update { name, doc } => {
+            let key = doc_key(c, doc.as_deref())?;
+            let cs: Vec<DocClass> = c
+                .send_json(
+                    Method::POST,
+                    &format!("/documents/{}/classes/update", enc(&key)),
+                    &UpdateClasses { name: name.clone() },
+                )
+                .await?;
+            doc_list(&cs);
+        }
+        ClassCmd::Release { name, version } => {
+            let i: ClassInfo = c
+                .send_json(
+                    Method::POST,
+                    &format!("/classes/{}/release", enc(name)),
+                    &ReleaseClass {
+                        version: version.clone(),
+                        commit: None,
+                        note: None,
+                    },
+                )
+                .await?;
+            show(&i);
+        }
+        ClassCmd::Sync { name } => {
+            let g: GithubLink = c
+                .post_empty(&format!("/classes/{}/github/sync", enc(name)))
+                .await?;
+            println!(
+                "{} {}{}",
+                g.repo,
+                g.state,
+                g.detail.map(|d| format!(": {d}")).unwrap_or_default()
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn board(c: &Client, cmd: &BoardCmd) -> Result<ExitCode> {

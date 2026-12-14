@@ -1,0 +1,67 @@
+% TeX dojo specimen prose: original text, CC0. \SpecimenPara{n} sets paragraph n (1-12).
+\makeatletter
+\providecommand\SpecimenPara[1]{\csname specimen@p@#1\endcsname\par}
+\@namedef{specimen@p@1}{A copper rod is the simplest thing in the laboratory that still has
+something to teach. Heat one end and hold the other in ice, and after a few minutes the
+temperature along the rod settles into a straight line. The slope of that line, together with
+the power fed to the heater and the area of the rod, gives the thermal conductivity. Nothing
+about the measurement is difficult, yet a careless student can be off by a factor of two,
+because most of the heater's power never reaches the rod at all.}
+\@namedef{specimen@p@2}{The losses go everywhere a thermometer is not looking. Heat leaks
+through the clamps, radiates from the bare copper, and warms the air that drifts past the
+apparatus. A guarded heater, a second heater wrapped around the first and held at the same
+temperature, removes the largest of these paths: when there is no temperature difference
+between the two, no heat flows between them, and whatever the inner heater produces has
+nowhere to go but down the rod.}
+\@namedef{specimen@p@3}{Earlier versions of this experiment relied on insulation alone.
+Mineral wool, cork and later polystyrene foam were packed around the rod, and the remaining
+loss was estimated by running the heater with the cold end removed. That correction is
+reasonable when the rod is short and the insulation thick, but it grows quickly with
+temperature, and it assumes that the loss with the cold end attached is the same as without
+it, which is never quite true.}
+\@namedef{specimen@p@4}{Five thermocouples were fixed along the rod at intervals of
+twenty millimetres, each pressed into a shallow hole filled with conductive paste. Their
+voltages were read by a scanning meter once every ten seconds, and the heater power was taken
+from the product of its current and voltage, both measured at the heater's own terminals so
+that the leads would not count. A run was accepted only after every reading had stayed within
+a tenth of a kelvin for five minutes.}
+\@namedef{specimen@p@5}{Fitting a straight line to five points is not the same as
+believing it. The residuals were inspected for curvature, which would show that heat was still
+escaping from the sides, and for a single point standing apart from the others, which usually
+meant a thermocouple had worked loose. Two runs were repeated for that reason; in both cases
+the offending junction was re-seated and the line came back straight.}
+\@namedef{specimen@p@6}{The guarded runs agree with one another far better than the
+unguarded ones. Across eight runs at heater powers between two and twelve watts the
+conductivity varies by less than one and a half percent, with no trend in power. Without the
+guard the same rod appears to conduct between six and nineteen percent better than it does,
+and the apparent excess grows steadily with the temperature of the hot end.}
+\@namedef{specimen@p@7}{It is tempting to read the remaining scatter as noise and stop
+there. A closer look shows that the highest values all come from afternoon runs, when the
+room was a degree or two warmer and the ice bath had to be topped up more often. The cold end
+was therefore not as cold as the thermometer in the bath suggested, and the gradient along the
+rod was correspondingly smaller than assumed.}
+\@namedef{specimen@p@8}{None of this would matter in a teaching laboratory if the aim were
+only to obtain a number. The aim is different: it is to notice that every measurement rests
+on assumptions about where the energy goes, and that those assumptions can be tested. The
+guard is valuable less for the accuracy it buys than for the question it forces, namely what
+the heater is heating when it is not heating the rod.}
+\@namedef{specimen@p@9}{Several improvements suggest themselves. The thermocouples could be
+replaced by thin-film resistance thermometers, which would make the readings less sensitive
+to the paste and the depth of the holes. The ice bath could give way to a stirred water bath
+held at a fixed temperature by a small controller, removing the afternoon drift altogether.
+Neither change is expensive, and both would shorten the time a run takes to settle.}
+\@namedef{specimen@p@10}{A larger change would be to abandon the steady state entirely.
+If the heater is switched on and off with a known period, the temperature along the rod
+oscillates, and the way the oscillation shrinks and lags with distance depends on the
+diffusivity of the copper rather than its conductivity. The method is older than the guarded
+heater and needs no correction for losses at all, at the price of a more demanding analysis.}
+\@namedef{specimen@p@11}{The guarded measurement gives a conductivity of
+three hundred and ninety-four watts per metre per kelvin, within one percent of the value
+expected for annealed copper. More useful than the number is the record of how it was
+reached: which losses were removed, which were measured, and which were merely argued away.
+That record is what another student will need in order to do better.}
+\@namedef{specimen@p@12}{We thank the technical staff for building the guard heater from an
+old soldering iron and a length of nichrome wire, and for their patience when the first
+version caught fire. The thermocouples were lent by the materials laboratory, which asked
+only that they be returned in the order they were received.}
+\makeatother

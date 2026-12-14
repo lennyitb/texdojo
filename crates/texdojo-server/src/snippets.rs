@@ -540,6 +540,12 @@ async fn preamble_key(
     h.update(image.as_bytes());
     h.update([shell_escape as u8]);
     h.update(state.cfg.snippets_class.as_bytes());
+    // Classes that follow a branch change without a change to the document's files.
+    if let Ok(Some(d)) = crate::db::get_document(&state.db, doc_id).await {
+        if let Ok(p) = crate::classes::plan_for(state, &d, commit).await {
+            h.update(p.key().as_bytes());
+        }
+    }
     let h = with_repo(state, doc_id, move |repo| {
         gitrepo::for_each_file(repo, commit, |p, d, _| {
             if p != main {
@@ -650,6 +656,7 @@ async fn start_spare(state: &SharedState, doc: &crate::db::DocRow) -> Result<()>
     anyhow::ensure!(st.success(), "mkfifo failed");
     own.apply(&pipe);
 
+    let classes_mount = crate::classes::mount_quiet(state, &fresh, Some(commit)).await?;
     let mut spec = RunSpec::tex(
         &image,
         &state.cfg.run_user,
@@ -658,6 +665,7 @@ async fn start_spare(state: &SharedState, doc: &crate::db::DocRow) -> Result<()>
             Mount::ro(state.cfg.host_doc_dir(&doc.id, "warm/src"), WORKDIR),
             Mount::rw(state.cfg.host_doc_dir(&doc.id, "warm/out"), BUILDDIR),
             crate::volumes::mount(state, &doc.id)?,
+            classes_mount,
         ],
         command(fresh.engine(), &fresh.main, shell_escape),
     );

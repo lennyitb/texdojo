@@ -10,7 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
-use texdojo_api::{BuildStatus, DocEvent, NDJSON};
+use texdojo_api::{BuildBy, BuildStatus, DocEvent, NDJSON};
 use tokio::sync::broadcast;
 
 use crate::api::ApiResult;
@@ -37,6 +37,7 @@ pub fn head_moved(state: &SharedState, doc_id: &str, commit: &str, editor: &str)
     ));
 }
 
+#[cfg(test)]
 pub fn build_ended(
     state: &SharedState,
     doc_id: &str,
@@ -44,12 +45,55 @@ pub fn build_ended(
     commit: &str,
     status: BuildStatus,
 ) {
+    build_event(state, doc_id, build_id, commit, status, None, None, None);
+}
+
+/// A build started (`Running`) or ended, with who started it.
+#[allow(clippy::too_many_arguments)]
+pub fn build_event(
+    state: &SharedState,
+    doc_id: &str,
+    build_id: &str,
+    commit: &str,
+    status: BuildStatus,
+    by: Option<&BuildBy>,
+    on_main: Option<bool>,
+    error: Option<String>,
+) {
     let _ = state.doc_events.send((
         doc_id.to_string(),
         DocEvent::Build {
             build_id: build_id.to_string(),
             commit: commit.to_string(),
             status,
+            by: by.cloned(),
+            on_main,
+            error,
+        },
+    ));
+}
+
+/// Claude looked at a page (or a board's snippet).
+pub fn viewed(
+    state: &SharedState,
+    doc_id: &str,
+    by: BuildBy,
+    commit: Option<String>,
+    page: Option<u32>,
+    board: Option<(String, String)>,
+) {
+    let (board, snippet) = match board {
+        Some((b, s)) => (Some(b), Some(s)),
+        None => (None, None),
+    };
+    let _ = state.doc_events.send((
+        doc_id.to_string(),
+        DocEvent::View {
+            by,
+            commit,
+            page,
+            board,
+            snippet,
         },
     ));
 }
@@ -222,7 +266,10 @@ mod tests {
             DocEvent::Build {
                 build_id: "b1".into(),
                 commit: c2.to_string(),
-                status: BuildStatus::Ok
+                status: BuildStatus::Ok,
+                by: None,
+                on_main: None,
+                error: None,
             }
         );
     }

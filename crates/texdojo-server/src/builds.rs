@@ -67,43 +67,205 @@ pub async fn start(
     }
     let (commit, manifest) = resolve_with_manifest(&state, &doc, req.rev.clone()).await?;
     require_image(&state).await?;
-    let busy = state.try_busy(&doc.id).ok_or_else(AppError::busy)?;
-    let _ = caller;
-
+    let by = crate::activity::By::caller(caller);
+    let flight = crate::activity::Activity::in_flight(
+        &state,
+        &doc.id,
+        &commit.to_string(),
+        by.public.name.as_deref(),
+    );
     let (tx, rx) = mpsc::unbounded_channel();
+    let out = crate::activity::tap(&state, &doc.id, rx);
     tokio::spawn(async move {
-        let _busy = busy;
-        if let Err(e) = run_build(&state, &doc, commit, &manifest, &tx).await {
+        let _flight = flight;
+        let Some(_busy) = wait_busy(&state, &doc.id, &tx).await else {
+            let _ = tx.send(Event::Error {
+                message: AppError::busy().message().to_string(),
+            });
+            return;
+        };
+        if let Err(e) = run_build(&state, &doc, commit, &manifest, &tx, &by).await {
             warn!(doc = %doc.id, "build failed: {e:#}");
             let _ = tx.send(Event::Error {
                 message: format!("{e:#}"),
             });
         }
     });
-    Ok(event_stream(rx))
+    Ok(event_stream(out))
 }
 
-/// Builds `commit` (say, an agent's turn on its session branch) in the
-/// background and returns its events. Fails at once if the document is busy.
+/// Waits (up to 10 minutes) for the document's other build or tool run to finish,
+/// saying once in the log whose it is.
+async fn wait_busy(
+    state: &SharedState,
+    doc_id: &str,
+    tx: &mpsc::UnboundedSender<Event>,
+) -> Option<crate::BusyGuard> {
+    let started = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        if let Some(g) = state.try_busy(doc_id) {
+            return Some(g);
+        }
+        if started.elapsed() > std::time::Duration::from_secs(600) {
+            return None;
+        }
+        if !said {
+            said = true;
+            let who = state
+                .activity
+                .builder(doc_id)
+                .map(|w| format!(" ({w})"))
+                .unwrap_or_default();
+            send_log(
+                tx,
+                Stream::Stderr,
+                format!("texdojo: waiting for the build already running{who}\n"),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Builds `commit` (say, an agent's turn on its session branch) in the background and
+/// returns its events. Waits behind a build already running; reuses the last build's PDF
+/// when it compiled the same files.
 pub async fn spawn_commit(
     state: SharedState,
     doc: DocRow,
     commit: Oid,
+    by: crate::activity::By,
 ) -> ApiResult<mpsc::UnboundedReceiver<Event>> {
     let (commit, manifest) = resolve_with_manifest(&state, &doc, Some(commit.to_string())).await?;
     require_image(&state).await?;
-    let busy = state.try_busy(&doc.id).ok_or_else(AppError::busy)?;
+    let flight = crate::activity::Activity::in_flight(
+        &state,
+        &doc.id,
+        &commit.to_string(),
+        by.public.name.as_deref(),
+    );
     let (tx, rx) = mpsc::unbounded_channel();
+    let out = crate::activity::tap(&state, &doc.id, rx);
     tokio::spawn(async move {
-        let _busy = busy;
-        if let Err(e) = run_build(&state, &doc, commit, &manifest, &tx).await {
+        let _flight = flight;
+        let Some(_busy) = wait_busy(&state, &doc.id, &tx).await else {
+            let _ = tx.send(Event::Error {
+                message: AppError::busy().message().to_string(),
+            });
+            return;
+        };
+        if manifest.snippets.is_none() {
+            match reuse(&state, &doc, commit, &tx, &by).await {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => warn!(doc = %doc.id, "reusing the last build: {e:#}"),
+            }
+        }
+        if let Err(e) = run_build(&state, &doc, commit, &manifest, &tx, &by).await {
             warn!(doc = %doc.id, "build failed: {e:#}");
             let _ = tx.send(Event::Error {
                 message: format!("{e:#}"),
             });
         }
     });
-    Ok(rx)
+    Ok(out)
+}
+
+/// When the document's last build passed and compiled the same files as `commit` (a
+/// turn's build after Claude's own `texdojo build`, a merge that changed nothing), records
+/// it again for `commit` instead of compiling. Its log and SyncTeX are still in build/.
+async fn reuse(
+    state: &SharedState,
+    doc: &DocRow,
+    commit: Oid,
+    tx: &mpsc::UnboundedSender<Event>,
+    by: &crate::activity::By,
+) -> Result<bool> {
+    let Some(last) = db::list_builds(&state.db, &doc.id, 1)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(false);
+    };
+    if last.status() != BuildStatus::Ok || last.pdf_path.is_none() {
+        return Ok(false);
+    }
+    let Ok(last_commit) = Oid::from_str(&last.commit_sha) else {
+        return Ok(false);
+    };
+    let same = with_repo(state, &doc.id, move |repo| {
+        let a = repo.find_commit(last_commit)?.tree_id();
+        let b = repo.find_commit(commit)?.tree_id();
+        Ok(a == b)
+    })
+    .await?;
+    if !same {
+        return Ok(false);
+    }
+    let dir = state.cfg.doc_dir(&doc.id);
+    let from = dir.join(last.pdf_path.as_deref().unwrap_or_default());
+    let commit_s = commit.to_string();
+    let rel = format!("pdfs/{commit_s}.pdf");
+    if !from.exists() {
+        return Ok(false);
+    }
+    if from != dir.join(&rel) {
+        let tmp = dir.join(format!("pdfs/{commit_s}.pdf.tmp"));
+        std::fs::copy(&from, &tmp)?;
+        std::fs::rename(&tmp, dir.join(&rel))?;
+    }
+    let build_id = db::new_id();
+    db::insert_build(&state.db, &build_id, &doc.id, &commit_s).await?;
+    let on_main = crate::activity::on_main(state, &doc.id, commit).await;
+    let _ = tx.send(Event::Started {
+        build_id: build_id.clone(),
+        commit: commit_s.clone(),
+    });
+    crate::events::build_event(
+        state,
+        &doc.id,
+        &build_id,
+        &commit_s,
+        BuildStatus::Running,
+        Some(&by.public),
+        Some(on_main),
+        None,
+    );
+    send_log(
+        tx,
+        Stream::Stdout,
+        format!(
+            "texdojo: {} compiled the same files; using its PDF\n",
+            docs::short(&last.commit_sha)
+        ),
+    );
+    db::finish_build(
+        &state.db,
+        &build_id,
+        BuildStatus::Ok,
+        0,
+        Some(0),
+        last.warnings,
+        Some(&rel),
+    )
+    .await?;
+    crate::events::build_event(
+        state,
+        &doc.id,
+        &build_id,
+        &commit_s,
+        BuildStatus::Ok,
+        Some(&by.public),
+        Some(on_main),
+        None,
+    );
+    let _ = tx.send(Event::Done {
+        exit_code: Some(0),
+        timed_out: false,
+        elapsed_ms: 0,
+    });
+    Ok(true)
 }
 
 async fn run_build(
@@ -112,6 +274,7 @@ async fn run_build(
     commit: Oid,
     manifest: &Manifest,
     tx: &mpsc::UnboundedSender<Event>,
+    by: &crate::activity::By,
 ) -> Result<()> {
     let image = {
         let tx = tx.clone();
@@ -136,6 +299,17 @@ async fn run_build(
         build_id: build_id.clone(),
         commit: commit_s.clone(),
     });
+    let on_main = crate::activity::on_main(state, &doc.id, commit).await;
+    crate::events::build_event(
+        state,
+        &doc.id,
+        &build_id,
+        &commit_s,
+        BuildStatus::Running,
+        Some(&by.public),
+        Some(on_main),
+        None,
+    );
 
     // Export the commit's files; the compile sees them read-only.
     let dir = state.cfg.doc_dir(&doc.id);
@@ -244,7 +418,17 @@ async fn run_build(
                 None,
             )
             .await?;
-            crate::events::build_ended(state, &doc.id, &build_id, &commit_s, BuildStatus::Error);
+            crate::events::build_event(
+                state,
+                &doc.id,
+                &build_id,
+                &commit_s,
+                BuildStatus::Error,
+                Some(&by.public),
+                Some(on_main),
+                Some(format!("{e:#}")),
+            );
+            crate::activity::build_failed(state, doc, by, &commit_s, BuildStatus::Error, &[]).await;
             return Err(e);
         }
     };
@@ -329,7 +513,28 @@ async fn run_build(
         pdf_path.as_deref(),
     )
     .await?;
-    crate::events::build_ended(state, &doc.id, &build_id, &commit_s, status);
+    let errors = if status == BuildStatus::Ok {
+        vec![]
+    } else {
+        crate::workspace::read_file(&build_dir, &format!("{stem}.log"))
+            .ok()
+            .flatten()
+            .map(|l| crate::activity::first_errors(&String::from_utf8_lossy(&l), 3))
+            .unwrap_or_default()
+    };
+    crate::events::build_event(
+        state,
+        &doc.id,
+        &build_id,
+        &commit_s,
+        status,
+        Some(&by.public),
+        Some(on_main),
+        errors.first().cloned(),
+    );
+    if status != BuildStatus::Ok {
+        crate::activity::build_failed(state, doc, by, &commit_s, status, &errors).await;
+    }
     if let Err(e) = prune_pdfs(state, &doc.id).await {
         warn!(doc = %doc.id, "pruning PDFs: {e:#}");
     }

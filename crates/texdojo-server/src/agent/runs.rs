@@ -395,6 +395,23 @@ impl RunHandle {
         self.send(json!({"type": "interrupt"}));
     }
 
+    /// A build Claude started without waiting for it failed. Mid-turn, Claude gets a
+    /// message in the turn; between turns, the transcript gets a notice the editor can
+    /// offer to fix (it never starts a turn on its own).
+    pub fn build_failed(&self, text: &str, commit: &str, errors: &[String]) {
+        let live = !self.finishing.load(Ordering::SeqCst) && !self.idle();
+        self.emit(
+            "notice",
+            json!({"kind": "build_failed", "text": text, "commit": commit,
+                   "errors": errors, "told_claude": live}),
+        );
+        if live {
+            self.send(json!({"type": "user", "text": format!(
+                "[TeX dojo] {text} Fix it before you finish; `texdojo build` shows the full errors."
+            )}));
+        }
+    }
+
     pub fn set_model(&self, model: Option<&str>, effort: Option<&str>) {
         self.send(json!({"type": "model", "model": model, "effort": effort}));
     }
@@ -480,6 +497,10 @@ impl Runs {
     }
     pub fn get(&self, id: &str) -> Option<Arc<RunHandle>> {
         self.live.lock().unwrap().get(id).cloned()
+    }
+    /// The run going in a session, if any.
+    pub fn run_in_session(&self, sid: &str) -> Option<String> {
+        self.in_session(sid)
     }
     fn count(&self) -> usize {
         self.live.lock().unwrap().len()
@@ -588,16 +609,22 @@ You are working in TeX dojo, a server that keeps LaTeX documents in git and comp
 ## Writing LaTeX
 - Don't hard-wrap prose: write each paragraph on one line, however long. The editor wraps lines on screen, so breaks inside a sentence only get in the way. Keep the breaks that mean something: blank lines between paragraphs, `\\`, one `\item` per line, `\begin`/`\end` and sectioning commands on their own lines, and the line structure of code, tables and math. When TeX dojo commits your turn it joins any prose lines you wrapped anyway (never the person's own lines, and never in a way that changes the PDF), so read a file again before editing text you wrote earlier.
 
-## Compiling
-- Run `texdojo build` to compile. It saves /work and compiles it with TeX dojo's real build, the one that makes the person's PDF, in its own container. It prints whether the build passed, the TeX errors with context, and writes the full log to `/run/texdojo/build.log`. When the person asks you to build, this is the build they mean; tell them the result.
-- Prefer it to compiling here: this container's memory is shared with you, so a large document (pgfplots with big data files, many figures) can be killed here (exit 137) though it builds fine in TeX dojo's build. If you do compile here, use `latexmk -{engine_flag} -interaction=nonstopmode -outdir=/tmp/build {main}`, and delete /tmp/build after a killed compile, because a truncated `.aux` breaks the next one.
-- Commands may run in the foreground for up to 10 minutes; don't put builds in the background and poll them.
+## Compiling and checking your work
+- The person watches the PDF beside the source. Every `texdojo build` shows in their preview as it runs, so build where they can see it: don't compile with latexmk in this container unless `texdojo build` can't run.
+- `texdojo build` saves /work and compiles it with TeX dojo's real build, the one that makes the person's PDF, in its own container. It prints whether the build passed and the TeX errors with context, and writes the full log to `/run/texdojo/build.log`. When the person asks you to build, this is the build they mean; tell them the result.
+- TeX dojo builds your work after every turn anyway, and tells you if a build you started fails. You decide whether to wait for a build and look at it.
+- Wait and look when the change affects layout: figures, tables, page breaks, a new package or class option. Run `texdojo build`, then look at the pages you changed with `texdojo view <page>` (several pages or a range like `3-5` work too) and open the image it writes with Read. Check what the log can't tell you: float placement, overfull lines running into the margin, ?? for broken references, overlapping labels in plots, odd page breaks.
+- For changes that don't, such as rewording prose, run `texdojo build --no-wait` and keep working, or just end your turn. `texdojo view` waits for a running build before it renders.
+- A build takes as long as the person's own (often 10-30 s) and only one runs at a time, so build at checkpoints, not after every edit. Commands may run in the foreground for up to 10 minutes; don't put builds in the background and poll them.
+- `texdojo view` defaults to 110 dpi. Use `--dpi 80` to scan layout across several pages and `--dpi 150` to read small text in a figure. Look at the pages you changed and their neighbors, not the whole document.
+- When you looked, say what you checked ("checked p. 4-5: the table fits the column now").
+- If you must compile here (say `texdojo build` is unavailable), use `latexmk -{engine_flag} -interaction=nonstopmode -outdir=/tmp/build {main}`, and delete /tmp/build after a killed compile, because a truncated `.aux` breaks the next one. This container's memory is shared with you, so a large document can be killed here (exit 137) though it builds fine in TeX dojo's build.
 
 ## Trying variants: snippet boards
 - When asked to try versions of a figure, chart or equation, use a snippet board, not the document: `.snippets/<name>.tex`, a file of `\snippet{{title}}` variants that build with the document's own preamble, class and files (data/, plots/, figures/), each as its own small cropped page. The document's build ignores boards.
 - `texdojo board new --from <label>` makes a board linked to that figure (or `--line N` for one without a label). Its first variant, `Original`, is the figure as it is now: leave it, so the person can compare. The board builds at the figure's width and shows a read-only Current tile.
 - Add each variant as its own `\snippet{{title}}` block with a title that says what differs ("Log axis, annotated", not "Variant 3"), one idea per variant. Lines before the first `\snippet` are setup for every variant (`\usepackage` works there).
-- `texdojo board build <name>` builds it (about 1 s once warm) and lists each snippet's page, size and errors; fix the ones that broke. Then report the variants by title, a line or two each.
+- `texdojo board build <name>` builds it (about 1 s once warm) and lists each snippet's page, size and errors; fix the ones that broke. Look at each variant with `texdojo board view <name> <title or number>` (it writes an image; open it with Read), then report the variants by title, a line or two each.
 - Don't promote unless the person asked you to pick or named one: `texdojo board promote <name> <title>` puts it into the figure, keeping its caption, label and placement. Don't edit the document while working on variants, and don't delete boards you didn't make. `texdojo board help` lists the rest.
 
 ## Packages and limits
@@ -1862,7 +1889,10 @@ async fn save_turn(ctx: &Drive, message: &str) -> Option<git2::Oid> {
 async fn build(ctx: &Drive, commit: git2::Oid) {
     let h = ctx.handle.clone();
     let c = commit.to_string();
-    match builds::spawn_commit(ctx.state.clone(), ctx.doc.clone(), commit).await {
+    let by = crate::activity::By::session(&ctx.state, &ctx.session)
+        .await
+        .auto();
+    match builds::spawn_commit(ctx.state.clone(), ctx.doc.clone(), commit, by).await {
         Ok(mut rx) => {
             let task = tokio::spawn(async move {
                 let mut build_id = None;

@@ -1357,9 +1357,23 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
                 let _g = live.lock.lock().await;
                 save(&state, &s, Some("Build check")).await
             };
+            let no_wait = args.iter().any(|a| a == "--no-wait");
             match saved {
+                Ok((tip, _)) if no_wait => {
+                    let by = crate::activity::By::session(&state, &s).await.notifying();
+                    let (st, s2) = (state.clone(), s.clone());
+                    tokio::spawn(async move {
+                        let _ = build_check(&st, &s2, tip, by).await;
+                    });
+                    out.push_str(&format!(
+                        "started the build of {}; the person's preview shows it as it runs. \
+                         `texdojo view` waits for it; if it fails, TeX dojo tells you.\n",
+                        docs::short(&tip.to_string())
+                    ));
+                }
                 Ok((tip, _)) => {
-                    let (text, ok) = build_check(&state, &s, tip).await;
+                    let by = crate::activity::By::session(&state, &s).await;
+                    let (text, ok) = build_check(&state, &s, tip, by).await;
                     out.push_str(&text);
                     if !ok {
                         code = 1;
@@ -1370,6 +1384,22 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
                     code = 1;
                 }
             }
+        }
+        "view" => {
+            let s = db::get_session(&state.db, &sid)
+                .await?
+                .context("no such session")?;
+            let (text, c) = view_command(&state, &s, &live, &args[1..]).await;
+            out.push_str(&text);
+            code = c;
+        }
+        "board" if args.get(1).map(String::as_str) == Some("view") => {
+            let s = db::get_session(&state.db, &sid)
+                .await?
+                .context("no such session")?;
+            let (text, c) = board_view_command(&state, &s, &live, &args[2..]).await;
+            out.push_str(&text);
+            code = c;
         }
         "board" => {
             let s = db::get_session(&state.db, &sid)
@@ -1428,7 +1458,8 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
         _ => {
             out.push_str(
                 "texdojo commands in a session:\n  \
-                 texdojo build               save, then compile on the server exactly as the PDF the person sees\n  \
+                 texdojo build [--no-wait]   save, then compile on the server exactly as the PDF the person sees\n  \
+                 texdojo view [page...]      render pages of your last build to /run/texdojo/view/ (open them with Read)\n  \
                  texdojo save [-m message]   commit the working copy to the session branch\n  \
                  texdojo status              show the session and whether the main line moved\n  \
                  texdojo deps apply          rebuild packages from texdojo.toml and restart\n  \
@@ -1465,13 +1496,18 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
 /// `texdojo build` in a session: compiles `commit` with the server's real build (its own
 /// container and limits, the PDF the person sees), and reports the result and errors.
 /// The full log goes to the session's control folder, read-only at /run/texdojo/build.log.
-pub async fn build_check(state: &SharedState, s: &SessionRow, commit: Oid) -> (String, bool) {
+pub async fn build_check(
+    state: &SharedState,
+    s: &SessionRow,
+    commit: Oid,
+    by: crate::activity::By,
+) -> (String, bool) {
     let Ok(Some(doc)) = db::get_document(&state.db, &s.document_id).await else {
         return ("texdojo: the document is gone\n".into(), false);
     };
     let started = Instant::now();
     let mut rx = loop {
-        match crate::builds::spawn_commit(state.clone(), doc.clone(), commit).await {
+        match crate::builds::spawn_commit(state.clone(), doc.clone(), commit, by.clone()).await {
             Ok(rx) => break rx,
             Err(e)
                 if e.status() == StatusCode::CONFLICT
@@ -1568,7 +1604,7 @@ fn log_errors(log: &str) -> String {
     let mut n = 0;
     let mut i = 0;
     while i < lines.len() && n < 12 {
-        if lines[i].starts_with('!') {
+        if crate::activity::error_line(lines[i]).is_some() {
             n += 1;
             for l in &lines[i..(i + 4).min(lines.len())] {
                 out.push_str("  ");
@@ -1685,7 +1721,8 @@ texdojo board new [name] --from <label>       a board linked to the figure with 
 texdojo board new [name] --line N [--end M] [--file f]   ...or the figure around line N, or exactly lines N-M\n  \
 texdojo board new <name>                      an empty board\n  \
 texdojo board build <name>                    save, then build the board; prints each snippet's page and errors\n  \
-texdojo board promote <name> <snippet> [--force]   put a variant (title or number) into the linked figure\n";
+texdojo board promote <name> <snippet> [--force]   put a variant (title or number) into the linked figure\n  \
+texdojo board view <name> [snippet] [--dpi N]  render a snippet (title, number or current) to /run/texdojo/view/; open it with Read\n";
 
 /// `texdojo board ...` in a session: works on the working copy at `work`.
 async fn board_command(
@@ -1970,5 +2007,261 @@ mod tests {
         }
         let body = gz.finish().unwrap();
         assert!(repack_upload(&body, 1000, 1000).is_err());
+    }
+}
+
+/// Pages asked for on a `texdojo view` line: numbers and ranges ("3", "2-4"), at most 8.
+fn parse_pages(args: &[String]) -> std::result::Result<(Vec<u32>, i64), String> {
+    let mut pages = Vec::new();
+    let mut dpi = 110;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--dpi" {
+            dpi = args
+                .get(i + 1)
+                .and_then(|d| d.parse().ok())
+                .ok_or("--dpi needs a number")?;
+            i += 2;
+            continue;
+        }
+        if let Some((x, y)) = a.split_once('-') {
+            let (x, y): (u32, u32) = (
+                x.parse().map_err(|_| format!("not a page range: {a}"))?,
+                y.parse().map_err(|_| format!("not a page range: {a}"))?,
+            );
+            if x == 0 || y < x {
+                return Err(format!("not a page range: {a}"));
+            }
+            pages.extend(x..=y.min(x + 20));
+        } else {
+            let p: u32 = a.parse().map_err(|_| format!("not a page number: {a}"))?;
+            if p == 0 {
+                return Err("pages count from 1".into());
+            }
+            pages.push(p);
+        }
+        i += 1;
+    }
+    if pages.is_empty() {
+        pages.push(1);
+    }
+    pages.dedup();
+    if pages.len() > 8 {
+        return Err("at most 8 pages at a time".into());
+    }
+    Ok((pages, dpi.clamp(50, 200)))
+}
+
+/// Where `texdojo view` writes its images, on the host and in the container.
+fn view_dir(state: &SharedState, s: &SessionRow) -> Result<std::path::PathBuf> {
+    let d = session_dir(state, &s.document_id, &s.id)
+        .join("ctl")
+        .join("view");
+    std::fs::create_dir_all(&d)?;
+    Ok(d)
+}
+
+async fn session_work(
+    state: &SharedState,
+    s: &SessionRow,
+    live: &Arc<Live>,
+) -> Result<crate::mcp::tools::Work> {
+    let doc = db::get_document(&state.db, &s.document_id)
+        .await?
+        .context("the document is gone")?;
+    Ok(crate::mcp::tools::Work {
+        doc,
+        s: s.clone(),
+        live: live.clone(),
+        container: s
+            .container_id
+            .clone()
+            .context("the session has no container")?,
+    })
+}
+
+/// `texdojo view [page...] [--dpi N]`: renders pages of this session's latest build (or
+/// main's, before the session built) for Claude's Read tool, and tells the editor which
+/// page Claude is looking at. Waits for a build of this work that is still running.
+async fn view_command(
+    state: &SharedState,
+    s: &SessionRow,
+    live: &Arc<Live>,
+    args: &[String],
+) -> (String, i32) {
+    let (pages, dpi) = match parse_pages(args) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                format!("texdojo: {e}\nusage: texdojo view [page|from-to ...] [--dpi 50-200]\n"),
+                2,
+            )
+        }
+    };
+    let r: Result<String> = async {
+        let w = session_work(state, s, live).await?;
+        let bref = branch_ref(&s.id);
+        let tips: Vec<Oid> = with_repo(state, &s.document_id, move |repo| {
+            let mut v = Vec::new();
+            if let Some(t) = gitrepo::ref_tip(repo, &bref)? {
+                v.push(t);
+            }
+            if let Some(h) = gitrepo::head(repo)? {
+                v.push(h);
+            }
+            Ok(v)
+        })
+        .await?;
+        let mut out = String::new();
+        if crate::activity::wait_for_builds(state, &s.document_id, &tips).await {
+            out.push_str("(waited for the build of your work to finish)\n");
+        }
+        let Some(b) = crate::activity::pick_build(state, &s.document_id, tips).await else {
+            anyhow::bail!("there is no built PDF of your work yet; run `texdojo build` first");
+        };
+        let pdf = tokio::fs::read(
+            state
+                .cfg
+                .doc_dir(&s.document_id)
+                .join(b.pdf_path.as_deref().unwrap_or_default()),
+        )
+        .await
+        .context("that build's PDF is no longer kept; run `texdojo build`")?;
+        let dir = view_dir(state, s)?;
+        let short = docs::short(&b.commit_sha).to_string();
+        out.push_str(&format!("from the build of {short} ({}):\n", b.started_at));
+        let by = crate::activity::By::session(state, s).await;
+        let mut shown = None;
+        for p in &pages {
+            match crate::mcp::tools::render(state, &w, pdf.clone(), *p as i64, dpi).await? {
+                Ok(png) => {
+                    let name = format!("page-{p}.png");
+                    std::fs::write(dir.join(&name), &png)?;
+                    out.push_str(&format!("  page {p}: {CTL_DIR}/view/{name}\n"));
+                    shown = Some(*p);
+                }
+                Err(m) => out.push_str(&format!(
+                    "  page {p}: {}\n",
+                    if [
+                        "Wrong page range",
+                        "first page",
+                        "greater than the number of pages",
+                        "out of range"
+                    ]
+                    .iter()
+                    .any(|k| m.contains(k))
+                    {
+                        "the PDF has fewer pages".to_string()
+                    } else {
+                        m
+                    }
+                )),
+            }
+        }
+        if let Some(p) = shown {
+            crate::events::viewed(
+                state,
+                &s.document_id,
+                by.public,
+                Some(b.commit_sha.clone()),
+                Some(p),
+                None,
+            );
+            out.push_str("Open the images with Read to see them.\n");
+        } else {
+            anyhow::bail!("{out}no page rendered");
+        }
+        Ok(out)
+    }
+    .await;
+    match r {
+        Ok(t) => (t, 0),
+        Err(e) => (format!("texdojo: {e:#}\n"), 1),
+    }
+}
+
+/// `texdojo board view <name> [snippet] [--dpi N]`: one snippet of a board's latest build
+/// as an image for Read.
+async fn board_view_command(
+    state: &SharedState,
+    s: &SessionRow,
+    live: &Arc<Live>,
+    args: &[String],
+) -> (String, i32) {
+    let mut dpi = 150;
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--dpi" {
+            dpi = args.get(i + 1).and_then(|d| d.parse().ok()).unwrap_or(150);
+            i += 2;
+        } else {
+            pos.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let Some(name) = pos.first().cloned() else {
+        return (
+            "usage: texdojo board view <name> [snippet title|number|current] [--dpi N]\n".into(),
+            2,
+        );
+    };
+    let which = pos
+        .get(1..)
+        .map(|v| v.join(" "))
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "1".into());
+    let r: Result<String> = async {
+        let w = session_work(state, s, live).await?;
+        let Some((built, path)) = crate::boards::build::kept(state, &s.document_id, &name, None)
+        else {
+            anyhow::bail!("board {name} has no build yet; run `texdojo board build {name}`");
+        };
+        let sn = crate::mcp::tools::pick_snippet(&built, &which)
+            .map_err(|e| anyhow::anyhow!("{e}\n{}", crate::boards::summary(&name, &built)))?
+            .clone();
+        let Some(page) = sn.page else {
+            anyhow::bail!(
+                "snippet {which:?} made no page; its errors:\n{}",
+                crate::boards::summary(&name, &built)
+            );
+        };
+        let pdf = tokio::fs::read(&path)
+            .await
+            .context("the board's PDF is no longer kept; build it again")?;
+        let png = match crate::mcp::tools::render(state, &w, pdf, page as i64, dpi.clamp(50, 200))
+            .await?
+        {
+            Ok(p) => p,
+            Err(m) => anyhow::bail!(m),
+        };
+        let title = if sn.current {
+            "Current".to_string()
+        } else if sn.title.is_empty() {
+            format!("snippet {page}")
+        } else {
+            sn.title.clone()
+        };
+        let file = format!("{name}-{page}.png");
+        std::fs::write(view_dir(state, s)?.join(&file), &png)?;
+        let by = crate::activity::By::session(state, s).await;
+        crate::events::viewed(
+            state,
+            &s.document_id,
+            by.public,
+            Some(built.commit.clone()),
+            None,
+            Some((name.clone(), title.clone())),
+        );
+        Ok(format!(
+            "\"{title}\" from board {name} (built from {}): {CTL_DIR}/view/{file}\nOpen it with Read to see it.\n",
+            docs::short(&built.commit)
+        ))
+    }
+    .await;
+    match r {
+        Ok(t) => (t, 0),
+        Err(e) => (format!("texdojo: {e:#}\n"), 1),
     }
 }

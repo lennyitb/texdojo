@@ -8,7 +8,7 @@ A LaTeX server for one person and their AI agents. It is one half of a pair: the
 - **A managed document library.** Each document is a git repository: every save is a version, with log, diff, tag and restore, and PDFs kept for tags and recent builds. Nightly restic backups go to any backend.
 - **An agent harness that forgives mistakes.** Claude runs server-side in the document's sandbox, one commit per turn. Turns merge into main when nothing clashes and can be undone one by one; when your edits and Claude's collide, it resolves the clash in your favor and shows you what it did.
 
-The [homepage](https://lenny.zone/texdojo) says the same in fewer words. Borrow any idea you like.
+The [homepage](https://texdojo.lenny.zone) says the same in fewer words. Borrow any idea you like.
 
 ## Quick start
 

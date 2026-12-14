@@ -1896,120 +1896,6 @@ async fn board_command(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut b = tar::Builder::new(Vec::new());
-        for (p, d) in files {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(d.len() as u64);
-            h.set_mode(0o644);
-            h.set_entry_type(tar::EntryType::Regular);
-            h.set_cksum();
-            b.append_data(&mut h, p, *d).unwrap();
-        }
-        b.into_inner().unwrap()
-    }
-
-    #[test]
-    fn work_tar_filtering() {
-        let t = tar_of(&[
-            ("work/main.tex", b"x"),
-            ("work/main.pdf", b"pdf"),
-            ("work/main.aux", b"aux"),
-            ("work/.hidden", b"h"),
-            ("work/figs/a.pdf", b"fig"),
-            ("work/notes.txt", b"n"),
-            ("work/.gitignore", b"notes.txt\n"),
-            ("work/__pycache__/x.pyc", b"c"),
-        ]);
-        let files = files_from_tar(&t, "main").unwrap();
-        let names: Vec<_> = files.files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(names, ["main.tex", "figs/a.pdf"]);
-        assert!(files.hides(".hidden") && files.hides("notes.txt") && files.hides(".gitignore"));
-        assert!(!files.hides("main.tex") && !files.hides(".snippets/sweep.tex"));
-    }
-
-    #[test]
-    fn saves_keep_hidden_files_and_boards() {
-        let dir = tempfile::tempdir().unwrap();
-        let repo = git2::Repository::init_bare(dir.path()).unwrap();
-        let f = |p: &str, d: &[u8]| NewFile {
-            path: p.into(),
-            data: d.to_vec(),
-            executable: false,
-        };
-        let tree = gitrepo::tree_from_files(
-            &repo,
-            &[
-                f("main.tex", b"old"),
-                f("gone.tex", b"g"),
-                f(".gitignore", b"notes.txt\n"),
-                f(".texdojo/comments.json", b"[]"),
-                f(".snippets/old.tex", b"o"),
-                f("notes.txt", b"n"),
-            ],
-        )
-        .unwrap();
-        let sig = git2::Signature::now("t", "t@example.com").unwrap();
-        let tip = repo
-            .commit(
-                None,
-                &sig,
-                &sig,
-                "base",
-                &repo.find_tree(tree).unwrap(),
-                &[],
-            )
-            .unwrap();
-        // the session edited main.tex, deleted gone.tex and the old board, made a new one
-        let t = tar_of(&[
-            ("work/main.tex", b"new"),
-            ("work/.gitignore", b"notes.txt\n"),
-            ("work/.snippets/new.tex", b"b"),
-            ("work/.texdojo/comments.json", b"[]"),
-        ]);
-        let work = files_from_tar(&t, "main").unwrap();
-        let out = save_tree(&repo, tip, &work).unwrap();
-        let c = repo
-            .commit(None, &sig, &sig, "save", &repo.find_tree(out).unwrap(), &[])
-            .unwrap();
-        let names: Vec<String> = gitrepo::list_files(&repo, Some(c))
-            .unwrap()
-            .into_keys()
-            .collect();
-        assert_eq!(
-            names,
-            [
-                ".gitignore",
-                ".snippets/new.tex",
-                ".texdojo/comments.json",
-                "main.tex",
-                "notes.txt"
-            ]
-        );
-    }
-
-    #[test]
-    fn repack_rejects_traversal() {
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        {
-            let mut b = tar::Builder::new(&mut gz);
-            let mut h = tar::Header::new_gnu();
-            h.set_size(1);
-            h.set_entry_type(tar::EntryType::Regular);
-            h.as_gnu_mut().unwrap().name[..9].copy_from_slice(b"../escape");
-            h.set_cksum();
-            b.append(&h, &b"x"[..]).unwrap();
-            b.finish().unwrap();
-        }
-        let body = gz.finish().unwrap();
-        assert!(repack_upload(&body, 1000, 1000).is_err());
-    }
-}
-
 /// Pages asked for on a `texdojo view` line: numbers and ranges ("3", "2-4"), at most 8.
 fn parse_pages(args: &[String]) -> std::result::Result<(Vec<u32>, i64), String> {
     let mut pages = Vec::new();
@@ -2263,5 +2149,132 @@ async fn board_view_command(
     match r {
         Ok(t) => (t, 0),
         Err(e) => (format!("texdojo: {e:#}\n"), 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn view_pages() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::parse_pages(&a(&[])).unwrap(), (vec![1], 110));
+        assert_eq!(
+            super::parse_pages(&a(&["2-4", "7", "--dpi", "80"])).unwrap(),
+            (vec![2, 3, 4, 7], 80)
+        );
+        assert!(super::parse_pages(&a(&["0"])).is_err());
+        assert!(super::parse_pages(&a(&["1-9"])).is_err());
+        assert_eq!(super::parse_pages(&a(&["--dpi", "900"])).unwrap().1, 200);
+    }
+
+    use super::*;
+
+    fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        for (p, d) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(d.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            b.append_data(&mut h, p, *d).unwrap();
+        }
+        b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn work_tar_filtering() {
+        let t = tar_of(&[
+            ("work/main.tex", b"x"),
+            ("work/main.pdf", b"pdf"),
+            ("work/main.aux", b"aux"),
+            ("work/.hidden", b"h"),
+            ("work/figs/a.pdf", b"fig"),
+            ("work/notes.txt", b"n"),
+            ("work/.gitignore", b"notes.txt\n"),
+            ("work/__pycache__/x.pyc", b"c"),
+        ]);
+        let files = files_from_tar(&t, "main").unwrap();
+        let names: Vec<_> = files.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, ["main.tex", "figs/a.pdf"]);
+        assert!(files.hides(".hidden") && files.hides("notes.txt") && files.hides(".gitignore"));
+        assert!(!files.hides("main.tex") && !files.hides(".snippets/sweep.tex"));
+    }
+
+    #[test]
+    fn saves_keep_hidden_files_and_boards() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let f = |p: &str, d: &[u8]| NewFile {
+            path: p.into(),
+            data: d.to_vec(),
+            executable: false,
+        };
+        let tree = gitrepo::tree_from_files(
+            &repo,
+            &[
+                f("main.tex", b"old"),
+                f("gone.tex", b"g"),
+                f(".gitignore", b"notes.txt\n"),
+                f(".texdojo/comments.json", b"[]"),
+                f(".snippets/old.tex", b"o"),
+                f("notes.txt", b"n"),
+            ],
+        )
+        .unwrap();
+        let sig = git2::Signature::now("t", "t@example.com").unwrap();
+        let tip = repo
+            .commit(
+                None,
+                &sig,
+                &sig,
+                "base",
+                &repo.find_tree(tree).unwrap(),
+                &[],
+            )
+            .unwrap();
+        // the session edited main.tex, deleted gone.tex and the old board, made a new one
+        let t = tar_of(&[
+            ("work/main.tex", b"new"),
+            ("work/.gitignore", b"notes.txt\n"),
+            ("work/.snippets/new.tex", b"b"),
+            ("work/.texdojo/comments.json", b"[]"),
+        ]);
+        let work = files_from_tar(&t, "main").unwrap();
+        let out = save_tree(&repo, tip, &work).unwrap();
+        let c = repo
+            .commit(None, &sig, &sig, "save", &repo.find_tree(out).unwrap(), &[])
+            .unwrap();
+        let names: Vec<String> = gitrepo::list_files(&repo, Some(c))
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ".gitignore",
+                ".snippets/new.tex",
+                ".texdojo/comments.json",
+                "main.tex",
+                "notes.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn repack_rejects_traversal() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        {
+            let mut b = tar::Builder::new(&mut gz);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.as_gnu_mut().unwrap().name[..9].copy_from_slice(b"../escape");
+            h.set_cksum();
+            b.append(&h, &b"x"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        let body = gz.finish().unwrap();
+        assert!(repack_upload(&body, 1000, 1000).is_err());
     }
 }

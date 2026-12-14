@@ -35,6 +35,11 @@ catches up with main, so the owner and other Claudes see your edits at once. Use
 real build (the PDF the owner sees) and view_pdf to look at pages. Prefer edit_file for small changes. \
 Build output files (aux, log, pdf) are never committed. Extra packages go in texdojo.toml, then run \
 `texdojo deps apply` in the shell.\n\n\
+Don't hard-wrap LaTeX prose: write each paragraph on one line, however long; the owner's editor wraps \
+on screen. Keep meaningful breaks (blank lines between paragraphs, \\\\, one \\item per line, \
+\\begin/\\end and sectioning on their own lines, code, tables and math as laid out). When your change \
+is committed, prose lines you wrapped anyway are joined (only lines you added; the PDF is unchanged), \
+so read a file again before editing text you wrote earlier.\n\n\
 To try variants of a figure, chart or equation without touching the document, use a snippet board: \
 .snippets/<name>.tex, a file of \\snippet{title} variants built with the document's own preamble, \
 class and files, each as a small cropped page; the document's build ignores boards. Workflow: \

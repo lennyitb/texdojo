@@ -1,0 +1,116 @@
+% Specimen: a two-column paper. Title block over both columns, abstract and keywords,
+% sections, a figure* and a table* spanning both columns, footnotes, equations,
+% a bibliography, and a last page whose columns should balance.
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{url}
+\title{Measuring the Thermal Conductivity of Copper with a Guarded Heater}
+\author{Ada Example \and Ben Sample \and Chen Placeholder}
+\affiliation{Department of Physics, Example University}
+\email{ada@example.edu}
+\keywords{thermal conductivity, guarded heater, heat loss, laboratory methods}
+\date{December 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+A guarded heater removes the largest source of error in the classic steady-state
+measurement of thermal conductivity. Across eight runs between two and twelve watts the
+guarded apparatus gives $k = 394 \pm 5\,\mathrm{W\,m^{-1}\,K^{-1}}$ for annealed copper,
+while the same rod measured without the guard appears to conduct between six and nineteen
+percent better. We describe the apparatus, the checks applied to each run, and the
+remaining sources of scatter.
+\end{abstract}
+
+\section{Introduction}
+\SpecimenPara{1}
+\SpecimenPara{2}
+
+\section{Earlier methods}
+\SpecimenPara{3}
+The method of periodic heating\footnote{Often credited to {\AA}ngstr{\"o}m, who used it
+on bars of copper and iron in the 1860s.} avoids the problem altogether and is discussed in
+Section~\ref{sec:discussion}. Textbook treatments \cite{carslaw1959,incropera2007} give
+the theory; practical guidance is scattered across laboratory manuals
+\cite{lab-manual,smith2019}.
+
+\section{Method}
+\SpecimenPara{4}
+In the steady state the heat current through the rod is
+\begin{equation}
+  P = k A \frac{\Delta T}{\Delta x},
+  \label{eq:fourier}
+\end{equation}
+where $P$ is the heater power, $A$ the cross-sectional area and $\Delta T/\Delta x$ the
+measured gradient. Solving \eqref{eq:fourier} for $k$ and propagating the uncertainties gives
+\begin{equation}
+  \frac{\sigma_k}{k} = \sqrt{\left(\frac{\sigma_P}{P}\right)^2
+    + \left(\frac{2\sigma_d}{d}\right)^2
+    + \left(\frac{\sigma_g}{g}\right)^2 },
+\end{equation}
+with $d$ the rod diameter and $g$ the fitted gradient.
+\SpecimenPara{5}
+
+\begin{figure*}[t]
+  \centering
+  \specimenfigure{0.9\textwidth}{1.6in}{Wide figure: temperature along the rod for all eight runs}
+  \caption{Temperature against position for the eight guarded runs. Each line is a
+  least-squares fit to five thermocouples; the residuals are below 0.05\,K everywhere.
+  This figure spans both columns.}
+  \label{fig:profiles}
+\end{figure*}
+
+\section{Results}
+\SpecimenPara{6}
+Table~\ref{tab:runs} lists every run, and Figure~\ref{fig:profiles} shows the profiles.
+
+\begin{table*}[t]
+  \centering
+  \caption{Every run, with and without the guard heater.}
+  \label{tab:runs}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    Run & Power (W) & Hot end (\textdegree C) & Gradient (K/m) & $k$ guarded & $k$ unguarded & Excess (\%) \\
+    \midrule
+    1 & 2.0 & 31.2 & 105.3 & 392 & 416 & 6.1 \\
+    2 & 3.5 & 38.9 & 184.0 & 395 & 425 & 7.6 \\
+    3 & 5.0 & 46.4 & 262.9 & 393 & 432 & 9.9 \\
+    4 & 6.5 & 54.1 & 341.4 & 396 & 441 & 11.4 \\
+    5 & 8.0 & 61.7 & 420.6 & 394 & 447 & 13.5 \\
+    6 & 9.5 & 69.0 & 499.1 & 395 & 456 & 15.4 \\
+    7 & 11.0 & 76.8 & 578.8 & 393 & 461 & 17.3 \\
+    8 & 12.0 & 81.9 & 631.0 & 394 & 469 & 19.0 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\SpecimenPara{7}
+
+\begin{figure}[t]
+  \centering
+  \specimenfigure{\columnwidth}{1.3in}{Column figure: excess against hot-end temperature}
+  \caption{The unguarded excess grows with the temperature of the hot end.}
+  \label{fig:excess}
+\end{figure}
+
+\SpecimenPara{8}
+
+\section{Discussion}
+\label{sec:discussion}
+\SpecimenPara{9}
+\SpecimenPara{10}
+Three changes would help most:
+\begin{itemize}
+  \item thin-film thermometers in place of thermocouples;
+  \item a stirred, regulated cold bath;
+  \item periodic heating as an independent check \cite{angstrom1861}.
+\end{itemize}
+
+\section{Conclusion}
+\SpecimenPara{11}
+
+\section*{Acknowledgments}
+\SpecimenPara{12}
+
+\bibliographystyle{plain}
+\bibliography{specimens}
+\end{document}

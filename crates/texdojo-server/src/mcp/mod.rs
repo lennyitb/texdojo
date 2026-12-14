@@ -44,7 +44,15 @@ compile with board (about 1 s warm) and fix any snippet that reports errors; loo
 with view_pdf (board, snippet) before reporting; report them by title in a line or two each. \
 Only promote_snippet when the owner asked you to pick or named a variant. Lines before the first \
 \\snippet are setup for every variant (\\usepackage works there). Don't edit the document while \
-working on variants, and don't delete boards you didn't make.";
+working on variants, and don't delete boards you didn't make.\n\n\
+Document classes are documents too (list_classes): NAME.cls plus test.tex, a texdojo.toml [class] \
+section and CLASS.md, which says how that class is laid out; read it first. To work on a class: edit \
+the .cls with the file tools, then compile_specimens (ready-made sample documents: a two-column paper, \
+lab report, math, floats, bibliography, front matter, lists and code, a stress test, or any document) \
+and view_specimen the pages that changed; errors point at file:line in the class. Variants are option \
+sets in [class] options or patch files in .variants/NAME.tex. Documents pick classes with \
+set_document_class, which pins a commit; they don't follow later class edits until updated. Ask for a \
+release with release_class; only the owner tags it.";
 
 /// Routes outside the bearer-token middleware (they check auth themselves).
 pub fn public_routes() -> Router<SharedState> {

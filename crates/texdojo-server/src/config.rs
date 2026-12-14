@@ -77,6 +77,12 @@ pub struct Config {
 
     /// Git mirror URL template (`{slug}`, `{id}`), off when `None`.
     pub mirror_url: Option<String>,
+    /// GitHub token for class repos (`TEXDOJO_GITHUB_TOKEN`): a fine-grained token with
+    /// Administration (to create repos) and Contents (read and write).
+    pub github_token: Option<String>,
+    /// Account or organization new class repos are made in (`TEXDOJO_GITHUB_OWNER`);
+    /// the token's own account when unset.
+    pub github_owner: Option<String>,
     /// SSH private key for mirror pushes.
     pub mirror_key: Option<PathBuf>,
     /// The Claude agent harness and its model gateway.
@@ -319,6 +325,8 @@ impl Config {
                 .unwrap_or_else(|| "restic/restic:0.18.1".into()),
             restic_env,
             mirror_url: var("TEXDOJO_MIRROR_URL"),
+            github_token: var("TEXDOJO_GITHUB_TOKEN"),
+            github_owner: var("TEXDOJO_GITHUB_OWNER"),
             mirror_key: var("TEXDOJO_MIRROR_KEY").map(PathBuf::from),
             agent: AgentConfig::from_env()?,
             mcp: var("TEXDOJO_MCP").is_none_or(|v| v != "0" && v != "false"),
@@ -432,7 +440,7 @@ mod tests {
 }
 
 /// The class a class repo most likely holds: its name without `.git`.
-fn repo_class_name(url: &str) -> Option<String> {
+pub fn repo_class_name(url: &str) -> Option<String> {
     let name = url
         .trim()
         .trim_end_matches('/')

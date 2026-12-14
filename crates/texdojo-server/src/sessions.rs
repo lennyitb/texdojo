@@ -449,6 +449,16 @@ async fn start(state: &SharedState, s: &SessionRow, image: &str) -> Result<()> {
                 "/usr/local/bin/texdojo",
             ),
             crate::volumes::mount(state, &s.document_id)?,
+            {
+                let doc = db::get_document(&state.db, &s.document_id)
+                    .await?
+                    .context("document gone")?;
+                let head = doc
+                    .head
+                    .as_deref()
+                    .and_then(|h| git2::Oid::from_str(h).ok());
+                crate::classes::mount_quiet(state, &doc, head).await?
+            },
         ],
         vec!["sleep".into(), "infinity".into()],
     );

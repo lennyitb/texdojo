@@ -172,6 +172,13 @@ pub async fn after_commit(
     .await?;
     crate::events::head_moved(state, doc_id, &head.to_string(), editor);
     let _ = state.mirror_tx.send(doc_id.to_string());
+    // Classes: lock new [classes] entries; push class documents to their GitHub repos.
+    if !manifest.classes.is_empty() || editor != "texdojo" {
+        crate::classes::spawn_relock(state, doc_id);
+    }
+    if editor != "github" {
+        crate::classes::github::kick(state, doc_id);
+    }
     Ok(())
 }
 
@@ -238,6 +245,16 @@ pub async fn create(
     caller: &Caller,
     req: CreateDocument,
 ) -> ApiResult<DocRow> {
+    create_with(state, caller, req, None).await
+}
+
+/// Creates a document, from `files` when given instead of the request's template.
+pub async fn create_with(
+    state: &SharedState,
+    caller: &Caller,
+    req: CreateDocument,
+    given: Option<Vec<NewFile>>,
+) -> ApiResult<DocRow> {
     caller.require_owner()?;
     let title = req.title.trim().to_string();
     if title.is_empty() || title.len() > 200 {
@@ -256,7 +273,10 @@ pub async fn create(
     check_main(&main)?;
     let tags = check_tags(&req.tags)?;
     let wanted = req.slug.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let files = template_files(state, caller, req.template.as_deref(), &main).await?;
+    let files = match given {
+        Some(f) => f,
+        None => template_files(state, caller, req.template.as_deref(), &main).await?,
+    };
     let slug = match wanted {
         Some(s) => {
             if !valid_slug(s) {

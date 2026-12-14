@@ -12,10 +12,20 @@
 //! [snippets]            # makes this a snippet document
 //! class = "lennylab"    # the class snippets are set in (article when not installed)
 //! options = "11pt"
+//! [classes]             # classes from class documents, mounted at /classes/<name>
+//! twocol = "main"       # a branch, tag or commit; locked in texdojo.lock
+//! lennylab = { ref = "live" }   # follows the class document's main line, no lock
+//! [class]               # makes this a class document
+//! options = ["10pt", "draft"]   # option-set variants for its specimens
+//! specimens = ["two-column-paper", "math"]   # which specimens it builds (all when empty)
+//! requires = ["lennylab"]       # other class documents it loads
+//! fonts = ["Minion Pro"]        # fonts it needs (informational; never shipped in a repo)
 //! ```
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const FILE: &str = "texdojo.toml";
@@ -33,6 +43,45 @@ struct Raw {
     build: BuildSection,
     #[serde(default)]
     snippets: Option<SnippetsSection>,
+    #[serde(default)]
+    classes: BTreeMap<String, RawClassRef>,
+    #[serde(default)]
+    class: Option<ClassSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawClassRef {
+    Ref(String),
+    Table {
+        #[serde(rename = "ref")]
+        r#ref: String,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClassSection {
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(default)]
+    specimens: Vec<String>,
+    #[serde(default)]
+    requires: Vec<String>,
+    #[serde(default)]
+    fonts: Vec<String>,
+}
+
+/// `[class]`: the document is a class document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClassSettings {
+    /// Option-set variants, each as written between `[` and `]`.
+    pub options: Vec<String>,
+    /// Specimens it builds; every built-in one when empty.
+    pub specimens: Vec<String>,
+    /// Other class documents it needs mounted.
+    pub requires: Vec<String>,
+    pub fonts: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -75,6 +124,30 @@ pub struct Manifest {
     pub tex: Vec<String>,
     pub shell_escape: bool,
     pub snippets: Option<Snippets>,
+    /// `[classes]`: class name to ref (`main`, `v1.2`, a commit, or `live`).
+    pub classes: BTreeMap<String, String>,
+    /// `[class]`: present in class documents.
+    pub class: Option<ClassSettings>,
+}
+
+/// A class name: the class document's short name, so 1-40 of a-z, 0-9 and `-`.
+pub fn valid_class_name(c: &str) -> bool {
+    texdojo_api::valid_slug(c)
+}
+
+/// A git ref or commit as written in `[classes]`.
+pub fn valid_ref(r: &str) -> bool {
+    !r.is_empty()
+        && r.len() <= 100
+        && !r.starts_with(['-', '/', '.'])
+        && !r.contains("..")
+        && r.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+}
+
+/// Plain class options, like `11pt,draft`.
+pub fn valid_options(o: &str) -> bool {
+    o.len() <= 200 && !o.contains(|c: char| "[]{}\\%#\n".contains(c))
 }
 
 fn valid_apt(p: &str) -> bool {
@@ -123,7 +196,9 @@ pub fn valid_class(c: &str) -> bool {
 impl Manifest {
     /// `snippets` or `document`.
     pub fn kind(&self) -> &'static str {
-        if self.snippets.is_some() {
+        if self.class.is_some() {
+            texdojo_api::KIND_CLASS
+        } else if self.snippets.is_some() {
             texdojo_api::KIND_SNIPPETS
         } else {
             texdojo_api::KIND_DOCUMENT
@@ -171,6 +246,70 @@ impl Manifest {
                         bail!("texdojo.toml: [snippets] options must be plain class options, like \"11pt,draft\"");
                     }
                     Some(Snippets { class, options })
+                }
+            },
+            classes: {
+                let mut out = BTreeMap::new();
+                for (name, r) in raw.classes {
+                    let r = match r {
+                        RawClassRef::Ref(r) => r,
+                        RawClassRef::Table { r#ref } => r#ref,
+                    };
+                    let r = r.trim().to_string();
+                    if !valid_class_name(&name) {
+                        bail!(
+                            "texdojo.toml: [classes] {name:?} is not a class name (a-z, 0-9 and -)"
+                        );
+                    }
+                    if !valid_ref(&r) {
+                        bail!(
+                            "texdojo.toml: [classes] {name} = {r:?} is not a branch, tag or commit"
+                        );
+                    }
+                    out.insert(name, r);
+                }
+                if out.len() > 20 {
+                    bail!("texdojo.toml: at most 20 [classes]");
+                }
+                out
+            },
+            class: match raw.class {
+                None => None,
+                Some(c) => {
+                    let mut options = Vec::new();
+                    for o in c.options {
+                        let o = o.trim().to_string();
+                        if !valid_options(&o) {
+                            bail!("texdojo.toml: [class] options {o:?} must be plain class options, like \"10pt,draft\"");
+                        }
+                        if !options.contains(&o) {
+                            options.push(o);
+                        }
+                    }
+                    let names = |v: Vec<String>, what: &str| -> Result<Vec<String>> {
+                        let mut out = Vec::new();
+                        for n in v {
+                            let n = n.trim().to_string();
+                            if !valid_class_name(&n) {
+                                bail!("texdojo.toml: [class] {what} {n:?} is not a valid name");
+                            }
+                            if !out.contains(&n) {
+                                out.push(n);
+                            }
+                        }
+                        Ok(out)
+                    };
+                    Some(ClassSettings {
+                        options,
+                        specimens: names(c.specimens, "specimens")?,
+                        requires: names(c.requires, "requires")?,
+                        fonts: c
+                            .fonts
+                            .into_iter()
+                            .map(|f| f.trim().to_string())
+                            .filter(|f| !f.is_empty() && f.len() < 100)
+                            .collect(),
+                    })
                 }
             },
         })
@@ -266,6 +405,61 @@ impl Manifest {
     }
 }
 
+/// `texdojo.lock`: the commit each `[classes]` entry resolved to. The server writes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lock {
+    #[serde(default)]
+    pub classes: BTreeMap<String, LockEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockEntry {
+    #[serde(rename = "ref")]
+    pub r#ref: String,
+    pub commit: String,
+    /// The day it was locked, `YYYY-MM-DD`.
+    pub locked: String,
+}
+
+impl Lock {
+    /// The lock in a document's files; a missing or broken one is empty.
+    pub fn from_file(data: Option<&[u8]>) -> Lock {
+        data.and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|s| toml::from_str(s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = String::from(
+            "# Written by TeX dojo: the class commits this document builds with.\n\
+             # Change classes in texdojo.toml; move a lock with :ClassUpdate or `texdojo class update`.\n",
+        );
+        for (name, e) in &self.classes {
+            s.push_str(&format!(
+                "\n[classes.{name}]\nref = {}\ncommit = {}\nlocked = {}\n",
+                toml_str(&e.r#ref),
+                toml_str(&e.commit),
+                toml_str(&e.locked)
+            ));
+        }
+        s
+    }
+}
+
+fn toml_str(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+/// `texdojo.toml` text with `[classes] name = "ref"` set, keeping everything else as written.
+pub fn set_class_entry(text: &str, name: &str, r#ref: &str) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().context("texdojo.toml")?;
+    if !doc.contains_key("classes") {
+        doc["classes"] = toml_edit::table();
+    }
+    doc["classes"][name] = toml_edit::value(r#ref);
+    Ok(doc.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +493,33 @@ mod tests {
         assert!(Manifest::parse("").unwrap() == Manifest::default());
         assert!(Manifest::parse("[snippets]\nclass=\"x}\\\\input\"").is_err());
         assert!(Manifest::parse("[snippets]\noptions=\"a]{x}\"").is_err());
+    }
+
+    #[test]
+    fn classes_sections() {
+        let m = Manifest::parse(
+            "[classes]\ntwocol = \"main\"\nlennylab = { ref = \"live\" }\n[class]\noptions = [\"10pt\", \"draft\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.classes.get("twocol").map(String::as_str), Some("main"));
+        assert_eq!(m.classes.get("lennylab").map(String::as_str), Some("live"));
+        assert_eq!(m.kind(), texdojo_api::KIND_CLASS);
+        assert_eq!(m.class.unwrap().options, vec!["10pt", "draft"]);
+        assert!(Manifest::parse("[classes]\nTwo = \"main\"\n").is_err());
+        assert!(Manifest::parse("[classes]\ntwo = \"--upload-pack=x\"\n").is_err());
+        assert!(Manifest::parse("[class]\noptions = [\"a]{b\"]\n").is_err());
+        let t = set_class_entry("[python]\npackages = []\n", "twocol", "v1.0").unwrap();
+        assert_eq!(Manifest::parse(&t).unwrap().classes["twocol"], "v1.0");
+        let mut l = Lock::default();
+        l.classes.insert(
+            "twocol".into(),
+            LockEntry {
+                r#ref: "main".into(),
+                commit: "abc".into(),
+                locked: "2026-12-14".into(),
+            },
+        );
+        assert_eq!(Lock::from_file(Some(l.to_text().as_bytes())), l);
     }
 
     #[test]

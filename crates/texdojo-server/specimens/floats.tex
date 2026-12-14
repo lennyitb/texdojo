@@ -1,0 +1,94 @@
+% Specimen: floats and tables. Many floats in a row, wide and narrow tables, side-by-side
+% figures, long and short captions, and placement under pressure.
+\usepackage{booktabs}
+\title{Floats and Tables}
+\author{Chen Placeholder}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\section{A run of floats}
+\SpecimenPara{1}
+
+\begin{figure}[htbp]
+  \centering
+  \specimenfigure{\linewidth}{1.4in}{Figure 1: full column width}
+  \caption{A figure as wide as the column.}
+  \label{fig:a}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{minipage}[b]{0.48\linewidth}
+    \centering
+    \specimenfigure{\linewidth}{1in}{(a) left}
+    \par\small (a) Before the guard
+  \end{minipage}\hfill
+  \begin{minipage}[b]{0.48\linewidth}
+    \centering
+    \specimenfigure{\linewidth}{1in}{(b) right}
+    \par\small (b) After the guard
+  \end{minipage}
+  \caption{Two panels side by side, each with its own label, and a caption long enough to
+  run onto a second and then a third line so that the caption's own paragraph shape, its
+  indentation and its spacing above and below all show.}
+  \label{fig:b}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{A narrow table.}
+  \label{tab:narrow}
+  \begin{tabular}{@{}lr@{}}
+    \toprule
+    Material & $k$ (W/m/K) \\
+    \midrule
+    Copper & 394 \\
+    Aluminium & 237 \\
+    Brass & 109 \\
+    Steel & 50 \\
+    Glass & 1.0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\SpecimenPara{2}
+\SpecimenPara{3}
+
+\begin{table*}[t]
+  \centering
+  \caption{A wide table that spans the text block in two-column layouts.}
+  \label{tab:wide}
+  \begin{tabular}{@{}lrrrrrrrr@{}}
+    \toprule
+    Rod & Length (mm) & Diameter (mm) & Wells & Paste & Guard & Runs & $k$ (W/m/K) & Spread (\%) \\
+    \midrule
+    A & 150 & 25.4 & 5 & silver & yes & 8 & 394 & 1.4 \\
+    B & 150 & 25.4 & 5 & silver & no & 8 & 447 & 11.2 \\
+    C & 300 & 12.7 & 9 & zinc oxide & yes & 6 & 389 & 2.6 \\
+    D & 300 & 12.7 & 9 & zinc oxide & no & 6 & 471 & 15.8 \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\begin{figure}[htbp]
+  \centering
+  \specimenfigure{0.6\linewidth}{0.9in}{Figure 3: small}
+  \caption{A small figure.}
+  \label{fig:c}
+\end{figure}
+
+\begin{figure}[htbp]
+  \centering
+  \specimenfigure{\linewidth}{2.2in}{Figure 4: tall}
+  \caption{A tall figure that competes with the others for space.}
+  \label{fig:d}
+\end{figure}
+
+\SpecimenPara{4}
+Figures~\ref{fig:a}--\ref{fig:d} and Tables~\ref{tab:narrow} and~\ref{tab:wide} should
+appear in order, near where they are first mentioned.
+\SpecimenPara{5}
+\SpecimenPara{6}
+\SpecimenPara{7}
+\end{document}

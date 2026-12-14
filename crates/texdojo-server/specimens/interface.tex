@@ -1,0 +1,10 @@
+% TeX dojo specimen interface: fallbacks for commands a class may not define.
+\makeatletter
+\providecommand\affiliation[1]{\gdef\specimen@affiliation{#1}}
+\providecommand\email[1]{\gdef\specimen@email{#1}}
+\providecommand\keywords[1]{\gdef\specimen@keywords{#1}}
+\@ifundefined{abstract}{\newenvironment{abstract}{\par\small\noindent\textbf{Abstract.}\enspace}{\par}}{}
+% A placeholder figure: a framed box of the given width and height with a label.
+\providecommand\specimenfigure[3]{%
+  \fbox{\parbox[c][#2][c]{\dimexpr#1-2\fboxsep-2\fboxrule\relax}{\centering\small #3}}}
+\makeatother

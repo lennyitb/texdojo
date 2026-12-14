@@ -1,0 +1,82 @@
+% Specimen: a lab report. Objective, equipment, procedure, data tables, plots,
+% analysis with equations, error analysis, conclusion and an appendix.
+\usepackage{amsmath}
+\usepackage{booktabs}
+\title{Lab 8: Thermal Conductivity of a Copper Rod}
+\author{Ada Example}
+\affiliation{PHYS 2140, Section 3}
+\date{December 2026}
+\begin{document}
+\maketitle
+
+\section{Objective}
+Measure the thermal conductivity of a copper rod in the steady state, first with
+insulation alone and then with a guard heater, and account for the difference.
+
+\section{Equipment}
+\begin{itemize}
+  \item Copper rod, 25.4\,mm diameter, 150\,mm long, with five thermocouple wells
+  \item Main heater and guard heater, each on its own bench supply
+  \item Ice bath and stirrer
+  \item Scanning multimeter with a thermocouple card
+\end{itemize}
+
+\section{Procedure}
+\begin{enumerate}
+  \item Seat the thermocouples in conductive paste and check each against the ice bath.
+  \item Set the main heater to the first power and the guard to the same temperature.
+  \item Record all five temperatures every ten seconds until they are steady for five minutes.
+  \item Repeat for each power, then repeat the whole set with the guard switched off.
+\end{enumerate}
+\SpecimenPara{4}
+
+\section{Data}
+\begin{table}[h]
+  \centering
+  \caption{Steady-state temperatures for the 6.5\,W guarded run.}
+  \label{tab:temps}
+  \begin{tabular}{@{}rrr@{}}
+    \toprule
+    Position $x$ (mm) & $T$ (\textdegree C) & Residual (K) \\
+    \midrule
+    10 & 54.06 & $+0.02$ \\
+    30 & 47.24 & $-0.03$ \\
+    50 & 40.41 & $+0.01$ \\
+    70 & 33.58 & $+0.01$ \\
+    90 & 26.76 & $-0.01$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[h]
+  \centering
+  \specimenfigure{0.8\linewidth}{2in}{Plot: temperature against position, with fit}
+  \caption{Temperature along the rod for the 6.5\,W guarded run. The line is a
+  least-squares fit with slope $-341.4\,\mathrm{K/m}$.}
+  \label{fig:fit}
+\end{figure}
+
+\section{Analysis}
+With $P = 6.50\,\mathrm{W}$, $d = 25.4\,\mathrm{mm}$ and the fitted gradient,
+\begin{align}
+  A &= \frac{\pi d^2}{4} = 5.067\times10^{-4}\,\mathrm{m^2}, \\
+  k &= \frac{P}{A\,|g|} = \frac{6.50}{(5.067\times10^{-4})(341.4)}
+     = 375.8\,\mathrm{W\,m^{-1}\,K^{-1}}.
+\end{align}
+\SpecimenPara{5}
+
+\section{Error analysis}
+The relative uncertainty is
+\begin{equation}
+  \frac{\sigma_k}{k} = \sqrt{(0.004)^2 + (2\times0.002)^2 + (0.011)^2} = 0.0124,
+\end{equation}
+so $k = 376 \pm 5\,\mathrm{W\,m^{-1}\,K^{-1}}$ for this run.
+\SpecimenPara{7}
+
+\section{Conclusion}
+\SpecimenPara{11}
+
+\appendix
+\section{Raw readings}
+\SpecimenPara{2}
+\end{document}

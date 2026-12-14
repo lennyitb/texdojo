@@ -47,6 +47,9 @@ const STOP_GRACE: Duration = Duration::from_secs(30);
 /// Runs that may wait for a slot, beyond those running.
 const MAX_QUEUED: usize = 20;
 
+/// Failed-build messages sent to Claude per message from the person.
+const MAX_BUILD_NUDGES: u8 = 2;
+
 /// Largest prompt or message accepted.
 const MAX_MESSAGE: usize = 200_000;
 
@@ -316,6 +319,9 @@ pub struct RunHandle {
     limit_hit: Mutex<Option<String>>,
     agent_failed: Mutex<Option<String>>,
     in_turn: AtomicBool,
+    /// Failed-build messages TeX dojo sent Claude since the person last wrote: at most
+    /// [`MAX_BUILD_NUDGES`], so a build only a person can fix never keeps Claude going.
+    build_nudges: AtomicU8,
     /// Accept edits: each turn merges into main when it ends.
     pub auto_accept: AtomicBool,
     /// The branch tip after the last turn: work saved mid-turn (`texdojo build`) still
@@ -381,6 +387,7 @@ impl RunHandle {
         }
         check_text(text)?;
         *self.last_message.lock().unwrap() = text.to_string();
+        self.build_nudges.store(0, Ordering::SeqCst);
         let queued = self.in_turn.swap(true, Ordering::SeqCst);
         self.emit("user", json!({"text": text}));
         let full = match note {
@@ -399,7 +406,11 @@ impl RunHandle {
     /// message in the turn; between turns, the transcript gets a notice the editor can
     /// offer to fix (it never starts a turn on its own).
     pub fn build_failed(&self, text: &str, commit: &str, errors: &[String]) {
-        let live = !self.finishing.load(Ordering::SeqCst) && !self.idle();
+        // Only mid-turn, and only twice per message from the person: Claude stopping to
+        // ask for help must end the chain, never restart it.
+        let live = !self.finishing.load(Ordering::SeqCst)
+            && !self.idle()
+            && self.build_nudges.fetch_add(1, Ordering::SeqCst) < MAX_BUILD_NUDGES;
         self.emit(
             "notice",
             json!({"kind": "build_failed", "text": text, "commit": commit,
@@ -886,6 +897,7 @@ async fn start_inner(
         limit_hit: Mutex::new(None),
         agent_failed: Mutex::new(None),
         in_turn: AtomicBool::new(false),
+        build_nudges: AtomicU8::new(0),
         auto_accept: AtomicBool::new(accept == AcceptMode::Auto),
         last_turn_tip: Mutex::new(start_tip),
         finishing: AtomicBool::new(false),

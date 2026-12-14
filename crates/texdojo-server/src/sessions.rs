@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use axum::http::StatusCode;
 use git2::Oid;
-use texdojo_api::{always_ignored, safe_rel_path, Session, SessionStatus};
+use texdojo_api::{always_ignored, safe_rel_path, IdentityKind, Session, SessionStatus};
 use texdojo_runner::{Mount, RunSpec, LABEL_SESSION, WORKDIR};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{info, warn};
@@ -695,6 +695,72 @@ pub fn save_tree(repo: &git2::Repository, tip: Oid, work: &WorkFiles) -> Result<
     gitrepo::tree_from_files(repo, &files)
 }
 
+/// Joins the lines Claude hard-wrapped in the `.tex` files it changed since `tip`
+/// (see `unwrap`). Returns the files it rewrote.
+fn unwrap_files(repo: &git2::Repository, tip: Oid, files: &mut [NewFile]) -> Vec<NewFile> {
+    let Ok(tree) = repo.find_commit(tip).and_then(|c| c.tree()) else {
+        return Vec::new();
+    };
+    let mut changed = Vec::new();
+    for f in files.iter_mut() {
+        if !crate::unwrap::handles_path(&f.path) {
+            continue;
+        }
+        let Ok(new) = std::str::from_utf8(&f.data) else {
+            continue;
+        };
+        let old = match tree.get_path(std::path::Path::new(&f.path)) {
+            Ok(e) => match repo.find_blob(e.id()) {
+                Ok(b) if b.content() == f.data.as_slice() => continue,
+                Ok(b) => match String::from_utf8(b.content().to_vec()) {
+                    Ok(s) => Some(s),
+                    Err(_) => continue,
+                },
+                Err(_) => continue,
+            },
+            Err(_) => None,
+        };
+        if let Some(joined) = crate::unwrap::unwrap_tex(old.as_deref(), new) {
+            f.data = joined.into_bytes();
+            changed.push(f.clone());
+        }
+    }
+    changed
+}
+
+/// Writes rewritten files into a session's /work, never through a link out of it.
+fn write_back(
+    dir: &std::path::Path,
+    files: &[NewFile],
+    owner: crate::workspace::Owner,
+) -> Result<()> {
+    let root = dir.canonicalize()?;
+    for f in files {
+        let Some(rel) = texdojo_api::safe_rel_path(&f.path) else {
+            continue;
+        };
+        let dest = dir.join(&rel);
+        let real = match dest.canonicalize() {
+            Ok(r) if r.starts_with(&root) && r == root.join(&rel) && r.is_file() => r,
+            _ => continue,
+        };
+        let tmp = real.with_file_name(format!(
+            ".{}.texdojo-unwrap",
+            real.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+        ));
+        std::fs::write(&tmp, &f.data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if f.executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        }
+        owner.apply(&tmp);
+        std::fs::rename(&tmp, &real)?;
+    }
+    Ok(())
+}
+
 /// Commits the working copy to the session branch if it changed. Returns the branch tip.
 pub async fn save(
     state: &SharedState,
@@ -712,38 +778,69 @@ pub async fn save_with(
     trailers: Vec<(String, String)>,
     merge_parent: Option<Oid>,
 ) -> Result<(Oid, bool)> {
+    save_report(state, s, message, trailers, merge_parent)
+        .await
+        .map(|(tip, committed, _)| (tip, committed))
+}
+
+/// `save_with`, also naming the files whose hard-wrapped lines it joined.
+pub async fn save_report(
+    state: &SharedState,
+    s: &SessionRow,
+    message: Option<&str>,
+    trailers: Vec<(String, String)>,
+    merge_parent: Option<Oid>,
+) -> Result<(Oid, bool, Vec<String>)> {
     let doc = db::get_document(&state.db, &s.document_id)
         .await?
         .context("document gone")?;
-    let files = read_work(state, s, &doc.main).await?;
+    let mut files = read_work(state, s, &doc.main).await?;
     let identity = db::get_identity(&state.db, &s.identity_id)
         .await?
         .context("identity gone")?;
     let caller = Caller::from_row(&identity);
+    // Claude's own saves (chat turns, MCP calls, agent ssh) join the lines it hard-wrapped
+    let unwrap = s.agent || s.mcp || caller.kind == IdentityKind::Agent;
     let mut author = caller.author(state, Some(&s.id));
     author.trailers.extend(trailers);
     let bref = branch_ref(&s.id);
     let msg = message
         .map(str::to_string)
         .unwrap_or_else(|| "Session save".into());
-    let (tip, committed) = with_repo(state, &doc.id, move |repo| {
+    let (tip, committed, unwrapped) = with_repo(state, &doc.id, move |repo| {
         let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+        let unwrapped = if unwrap {
+            unwrap_files(repo, tip, &mut files.files)
+        } else {
+            Vec::new()
+        };
         let tree = save_tree(repo, tip, &files)?;
         // a resolve turn: the commit merges main into the branch
         let parents: Vec<Oid> = std::iter::once(tip).chain(merge_parent).collect();
         if gitrepo::tree_of(repo, tip)? == tree && merge_parent.is_none() {
-            return Ok((tip, false));
+            return Ok((tip, false, unwrapped));
         }
         Ok((
             gitrepo::commit(repo, &bref, Some(tip), &parents, tree, &author, &msg)?,
             true,
+            unwrapped,
         ))
     })
     .await?;
+    let joined: Vec<String> = unwrapped.iter().map(|f| f.path.clone()).collect();
+    if !unwrapped.is_empty() {
+        // /work matches the commit again, so the next read doesn't see the wrapped lines
+        let dir = session_dir(state, &s.document_id, &s.id).join("work");
+        let own = docs::owner_ids(state);
+        let r = tokio::task::spawn_blocking(move || write_back(&dir, &unwrapped, own)).await;
+        if let Ok(Err(e)) | Err(e) = r.map_err(anyhow::Error::from) {
+            warn!(session = %s.id, "writing unwrapped lines back to /work: {e:#}");
+        }
+    }
     if committed {
         db::session_commit(&state.db, &s.id, &tip.to_string()).await?;
     }
-    Ok((tip, committed))
+    Ok((tip, committed, joined))
 }
 
 /// Ends a session: saves, merges or flags the branch, and removes the container.

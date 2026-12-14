@@ -434,7 +434,7 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
         .context("the session is gone")?;
     let saved = {
         let _g = w.live.lock.lock().await;
-        sessions::save_with(
+        sessions::save_report(
             state,
             &s,
             Some(message),
@@ -443,8 +443,18 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
         )
         .await?
     };
+    let note = if saved.2.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " TeX dojo joined the hard-wrapped prose lines you added in {} (one line per paragraph; \
+             the PDF is unchanged): read the file again before editing those lines.",
+            saved.2.join(", ")
+        )
+    };
+    let saved = (saved.0, saved.1);
     let merged = sessions::merge_turn(state, &s.id, true, vec![]).await?;
-    Ok(match (saved.1, merged) {
+    let line: String = match (saved.1, merged) {
         (false, TurnMerge::Nothing) => "No files changed.".into(),
         (_, TurnMerge::Merged { main, .. }) => format!(
             "Committed and merged into main at {}.",
@@ -464,7 +474,8 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
             paths.join(", ")
         ),
         (_, TurnMerge::Deferred) => "Committed; the merge waits.".into(),
-    })
+    };
+    Ok(line + &note)
 }
 
 /// Runs a command in the session container, with `stdin` as its input. Returns

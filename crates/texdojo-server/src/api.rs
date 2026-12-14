@@ -207,13 +207,11 @@ pub fn router(state: SharedState) -> Router {
         .merge(protected)
         .with_state(state.clone());
 
-    let home = crate::home::routes(&state.cfg.base_path).with_state(state.clone());
     let app = if state.cfg.base_path.is_empty() {
-        api.merge(home)
+        api
     } else {
         Router::new()
             .nest(&state.cfg.base_path, api)
-            .merge(home)
             .merge(crate::mcp::root_routes(&state.cfg.base_path).with_state(state.clone()))
     };
     app.layer(TraceLayer::new_for_http())

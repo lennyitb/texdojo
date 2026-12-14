@@ -12,7 +12,6 @@ mod db;
 mod docs;
 mod events;
 mod gitrepo;
-mod home;
 mod image;
 mod layers;
 mod manifest;

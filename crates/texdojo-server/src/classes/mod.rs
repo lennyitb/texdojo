@@ -19,6 +19,7 @@
 //! Class snapshots (`<data>/classes/<class doc id>/<commit>`) are made the first time a
 //! document needs a commit and are removed when nothing has used them for 30 days.
 
+pub mod degrade;
 pub mod github;
 pub mod routes;
 pub mod specimens;
@@ -41,6 +42,9 @@ use texdojo_runner::Mount;
 
 /// Where a class document's patch variants live: `.variants/<name>.tex`.
 pub const VARIANTS_DIR: &str = ".variants";
+/// Where a class document's own specimens live: `.specimens/<name>.tex`, plus any
+/// files they use.
+pub const SPECIMENS_DIR: &str = ".specimens";
 /// The variant every class has: the class as it is, with no options.
 pub const BASE_VARIANT: &str = "base";
 
@@ -937,21 +941,14 @@ pub async fn info(state: &SharedState, class: &DocRow, all: &[DocRow]) -> Result
                 let m =
                     Manifest::from_file(gitrepo::read_file(repo, h, manifest::FILE)?.as_deref())
                         .unwrap_or_default();
-                (
-                    variants(repo, h)?,
-                    m.class.map(|c| c.specimens).unwrap_or_default(),
-                )
+                let listed = m.class.map(|c| c.specimens).unwrap_or_default();
+                (variants(repo, h)?, specimens::listed(repo, h, listed)?)
             }
-            None => (vec![], vec![]),
+            None => (vec![], specimens::default_list()),
         };
         Ok((rel, vars, spec))
     })
     .await?;
-    let specimens = if specimens.is_empty() {
-        specimens::default_list()
-    } else {
-        specimens
-    };
     let mut used_by = Vec::new();
     for d in all {
         if d.id == class.id || d.archived {

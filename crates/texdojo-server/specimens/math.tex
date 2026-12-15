@@ -1,9 +1,7 @@
 % Specimen: math-heavy text. Theorems and proofs, align, cases, matrices, long
 % equations that won't fit a column, numbering, and inline math in running text.
-\usepackage{amsmath,amssymb,amsthm}
-\ifdefined\theorem\else\newtheorem{theorem}{Theorem}\fi
-\ifdefined\lemma\else\newtheorem{lemma}[theorem]{Lemma}\fi
-\ifdefined\definition\else\theoremstyle{definition}\newtheorem{definition}[theorem]{Definition}\fi
+\SpecimenUse{amsmath,amssymb,amsthm}
+\SpecimenTheorems
 \title{Heat Flow in a Finite Rod}
 \author{Ben Sample}
 \date{December 2026}
@@ -19,28 +17,28 @@ For $0<x<L$ and $t>0$ it satisfies
   \label{eq:heat}
 \end{equation}
 
-\begin{definition}
+\begin{specimendefinition}
 The \emph{steady state} of \eqref{eq:heat} is the solution $u_\infty(x)$ of
 $u'' = 0$ with the same boundary values, namely $u_\infty(x) = T_h + (T_c - T_h)\,x/L$.
-\end{definition}
+\end{specimendefinition}
 
-\begin{lemma}\label{lem:transient}
+\begin{specimenlemma}\label{lem:transient}
 The transient $v = u - u_\infty$ satisfies \eqref{eq:heat} with zero boundary values and
 $v(x,0) = f(x) - u_\infty(x)$.
-\end{lemma}
+\end{specimenlemma}
 \begin{proof}
 Both $u$ and $u_\infty$ satisfy the equation, which is linear, and they share their
 boundary values. \qedhere
 \end{proof}
 
-\begin{theorem}
+\begin{specimentheorem}
 The solution of \eqref{eq:heat} is
 \begin{equation}
   u(x,t) = u_\infty(x) + \sum_{n=1}^{\infty} b_n
      \exp\!\left(-\frac{n^2\pi^2\alpha t}{L^2}\right) \sin\frac{n\pi x}{L},
   \qquad b_n = \frac{2}{L}\int_0^L \bigl(f(x) - u_\infty(x)\bigr)\sin\frac{n\pi x}{L}\,dx .
 \end{equation}
-\end{theorem}
+\end{specimentheorem}
 \begin{proof}
 By Lemma~\ref{lem:transient} it is enough to solve for $v$. Separating variables,
 $v = X(x)\,\Theta(t)$ gives

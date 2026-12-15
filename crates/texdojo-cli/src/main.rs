@@ -2509,6 +2509,13 @@ async fn class(c: &Client, cmd: &ClassCmd) -> Result<ExitCode> {
                     r.warnings.len(),
                     r.boxes.len()
                 );
+                for e in &r.skipped {
+                    println!(
+                        "    skipped {}: {}",
+                        e.at.as_deref().unwrap_or("?"),
+                        e.message
+                    );
+                }
                 for e in &r.errors {
                     println!("    {}: {}", e.at.as_deref().unwrap_or("?"), e.message);
                 }

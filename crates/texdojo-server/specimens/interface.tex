@@ -1,10 +1,89 @@
-% TeX dojo specimen interface: fallbacks for commands a class may not define.
+% TeX dojo specimen interface. Loaded right after the class, before every specimen, so
+% that specimens work in any class: they load packages and make theorems and
+% bibliographies through these commands rather than on their own.
 \makeatletter
+
+% ---- Front matter: fallbacks for commands a class may not define.
 \providecommand\affiliation[1]{\gdef\specimen@affiliation{#1}}
 \providecommand\email[1]{\gdef\specimen@email{#1}}
 \providecommand\keywords[1]{\gdef\specimen@keywords{#1}}
 \@ifundefined{abstract}{\newenvironment{abstract}{\par\small\noindent\textbf{Abstract.}\enspace}{\par}}{}
-% A placeholder figure: a framed box of the given width and height with a label.
+
+% ---- \SpecimenUse{pkg,pkg}: load each package unless the class already has it, or it
+% would clash with what the class loaded (amssymb under unicode-math, amsthm next to
+% ntheorem). Options are never passed: a specimen takes packages as the class set them.
+\ExplSyntaxOn
+\NewDocumentCommand \SpecimenUse { m }
+  { \clist_map_inline:nn {#1} { \specimen_use:n {##1} } }
+\cs_new_protected:Npn \specimen_use:n #1
+  {
+    \IfPackageLoadedTF {#1} { }
+      {
+        \cs_if_exist:cTF { specimen@clash@#1 }
+          { \use:c { specimen@clash@#1 } {#1} }
+          { \usepackage {#1} }
+      }
+  }
+\ExplSyntaxOff
+% \specimen@clash@<pkg>{pkg}: loads it, or doesn't.
+\newcommand\specimen@unless[2]{\IfPackageLoadedTF{#1}{}{\usepackage{#2}}}
+\@namedef{specimen@clash@amssymb}{\specimen@unless{unicode-math}}
+\@namedef{specimen@clash@amsfonts}{\specimen@unless{unicode-math}}
+\@namedef{specimen@clash@amsthm}{\specimen@unless{ntheorem}}
+
+% ---- \SpecimenTheorems: specimentheorem, specimenlemma and specimendefinition. Each is
+% the class's own theorem, lemma or definition when that is a theorem environment
+% (made with \newtheorem), so the class's styling shows; otherwise it is a numbered
+% statement of TeX dojo's. A class's definition box that takes a term, say, is left
+% alone. proof and \qedhere are provided when missing.
+\newcommand\SpecimenTheorems{%
+  \specimen@thm{theorem}{Theorem}{plain}%
+  \specimen@thm{lemma}{Lemma}{plain}%
+  \specimen@thm{definition}{Definition}{definition}%
+  \@ifundefined{proof}{%
+    \newenvironment{proof}[1][Proof]{\par\noindent\textit{##1.}\enspace\ignorespaces}%
+      {\ifmmode\else\unskip\nobreak\hfill$\square$\fi\par}}{}%
+  \providecommand\qedhere{}}
+\newcounter{specimenthm}
+% \specimen@thm{env}{Name}{amsthm style}
+\newcommand\specimen@thm[3]{%
+  \specimen@ifthm{#1}%
+    {\newenvironment{specimen#1}{\begin{#1}}{\end{#1}}}%
+    {\ifdefined\theoremstyle\theoremstyle{#3}\fi
+     \newtheorem{specimen#1}[specimenthm]{#2}%
+     \ifdefined\theoremstyle\theoremstyle{plain}\fi}}
+% True when \env is a \newtheorem environment (the kernel's and amsthm's both go
+% through \@thm).
+\newcommand\specimen@ifthm[1]{%
+  \in@false
+  \ifcsname #1\endcsname
+    \expandafter\ifx\csname #1\endcsname\relax\else
+      \edef\specimen@a{\string\@thm}%
+      \edef\specimen@b{\expandafter\meaning\csname #1\endcsname}%
+      \edef\specimen@c{\noexpand\in@{\specimen@a}{\specimen@b}}%
+      \specimen@c
+    \fi
+  \fi
+  \ifin@ \expandafter\@firstoftwo \else \expandafter\@secondoftwo \fi}
+
+% ---- \SpecimenBibliography: the bibliography from specimens.bib with whatever the
+% class uses: biblatex, natbib (author-year needs plainnat) or plain BibTeX.
+\AddToHook{begindocument/before}{%
+  \IfPackageLoadedTF{biblatex}{\addbibresource{specimens.bib}}{}}
+\newcommand\SpecimenBibliography{%
+  \IfPackageLoadedTF{biblatex}{\printbibliography}{%
+    \IfPackageLoadedTF{natbib}{\bibliographystyle{plainnat}}{\bibliographystyle{plain}}%
+    \bibliography{specimens}}}
+
+% ---- A placeholder figure: a framed box of the given width and height with a label.
 \providecommand\specimenfigure[3]{%
   \fbox{\parbox[c][#2][c]{\dimexpr#1-2\fboxsep-2\fboxrule\relax}{\centering\small #3}}}
+
+% ---- \SpecimenSkipped{part}{why}: what TeX dojo sets in place of a part of a specimen
+% that failed in this class.
+\newcommand\SpecimenSkipped[2]{%
+  \par\noindent
+  \fbox{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule\relax}{\footnotesize
+    \textbf{Skipped in this class: #1.}\enspace #2}}%
+  \par}
 \makeatother

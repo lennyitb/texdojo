@@ -21,6 +21,7 @@ mod mirror;
 mod sessions;
 mod snippets;
 mod ssh;
+mod style;
 mod unwrap;
 mod volumes;
 mod workspace;

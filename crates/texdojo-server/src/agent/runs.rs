@@ -606,7 +606,7 @@ fn clamp_limits(state: &SharedState, req: Option<RunLimits>) -> RunLimits {
     }
 }
 
-fn system_append(doc: &DocRow) -> String {
+fn system_append(doc: &DocRow, style: Option<&str>) -> String {
     format!(
         r#"# TeX dojo
 
@@ -653,7 +653,7 @@ Keep the document compiling."#,
             "xelatex" => "xelatex",
             _ => "lualatex",
         },
-    )
+    ) + &crate::style::section(style)
 }
 
 /// Starts a run: opens (or reuses) the requester's agent session on the
@@ -859,7 +859,7 @@ async fn start_inner(
         "maxTurns": limits.turns,
         "maxBudgetUsd": (cred.kind == CredentialKind::ApiKey).then_some(limits.usd),
         "webSearch": state.cfg.agent.web_search,
-        "systemAppend": system_append(doc),
+        "systemAppend": system_append(doc, crate::style::guide(state).await.as_deref()),
     });
     let env = vec![
         format!("HOME={AGENT_HOME}"),

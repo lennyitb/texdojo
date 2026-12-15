@@ -239,7 +239,7 @@ async fn dispatch(state: &SharedState, caller: &Caller, m: Value) -> Option<Valu
                     "title": "TeX dojo",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": INSTRUCTIONS,
+                "instructions": format!("{INSTRUCTIONS}{}", crate::style::section(crate::style::guide(state).await.as_deref())),
             })
         }
         "ping" => json!({}),

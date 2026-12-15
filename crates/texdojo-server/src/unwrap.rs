@@ -10,7 +10,8 @@
 //! `a␠␠\n␠␠b` and `a b` give the same tokens. That holds wherever `^^M` keeps its
 //! normal catcode and the line holds no comment, so a break is joined only when:
 //!
-//! - both lines were added by the agent (the owner's own breaks are never touched),
+//! - both lines were added by the agent (the owner's own breaks are never touched,
+//!   except when the owner asks: [`unwrap_range`], the editor's `:Unwrap`),
 //! - both are prose: in the document body, inside environments known to hold
 //!   running text (not verbatim, code, tables, math displays, pictures or anything
 //!   unknown), and neither begins or ends an environment or a display,
@@ -226,18 +227,38 @@ pub fn unwrap_tex(old: Option<&str>, new: &str) -> Option<String> {
     if new.contains('\r') || file_changes_catcodes(new) {
         return None;
     }
+    let n = new.split('\n').count();
+    let added = added_lines(old, new, n)?;
+    join_marked(new, &added).map(|(text, _)| text)
+}
+
+/// Joins the hard-wrapped prose lines from line `from` to line `to` (1-based,
+/// inclusive; the whole file when None), the owner's lines included, with the same
+/// rules as [`unwrap_tex`]: the PDF doesn't change. Returns the joined text and the
+/// number of line breaks removed, or None when nothing is joined.
+pub fn unwrap_range(text: &str, range: Option<(usize, usize)>) -> Option<(String, usize)> {
+    if text.contains('\r') || file_changes_catcodes(text) {
+        return None;
+    }
+    let n = text.split('\n').count();
+    let (from, to) = range.unwrap_or((1, n));
+    let marked: Vec<bool> = (1..=n).map(|l| l >= from && l <= to).collect();
+    join_marked(text, &marked)
+}
+
+/// Joins consecutive marked prose lines that may be joined; checks the result keeps
+/// TeX's tokens. Returns the text and the number of breaks removed.
+fn join_marked(new: &str, marked: &[bool]) -> Option<(String, usize)> {
     let lines: Vec<&str> = new.split('\n').collect();
-    let added = added_lines(old, new, lines.len())?;
     let prose = prose_lines(&lines);
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut joined = false;
     let mut i = 0;
     while i < lines.len() {
         let mut cur = lines[i].trim_end().to_string();
         let mut last = i;
         while last + 1 < lines.len()
-            && added[last]
-            && added[last + 1]
+            && marked[last]
+            && marked[last + 1]
             && prose[last]
             && prose[last + 1]
             && can_continue(lines[last])
@@ -246,7 +267,6 @@ pub fn unwrap_tex(old: Option<&str>, new: &str) -> Option<String> {
             cur.push(' ');
             cur.push_str(lines[last + 1].trim());
             last += 1;
-            joined = true;
         }
         if last == i {
             // keep an untouched line byte for byte
@@ -256,11 +276,12 @@ pub fn unwrap_tex(old: Option<&str>, new: &str) -> Option<String> {
         }
         i = last + 1;
     }
-    if !joined {
+    let joins = lines.len() - out.len();
+    if joins == 0 {
         return None;
     }
     let result = out.join("\n");
-    same_tokens(new, &result).then_some(result)
+    same_tokens(new, &result).then_some((result, joins))
 }
 
 /// Which lines of `new` the change added: all of them for a new file.
@@ -626,5 +647,25 @@ mod tests {
     fn keeps_verb_lines_and_display_dollars() {
         let body = "use \\verb|x|\nhere\n$$\na\nb\n$$\n";
         assert_eq!(run(body), body);
+    }
+
+    #[test]
+    fn range_joins_the_owners_lines_only_inside_it() {
+        let text = format!("{DOC}One\ntwo\nthree\n\nFour\nfive\n\\end{{document}}\n");
+        let (all, n) = unwrap_range(&text, None).unwrap();
+        assert_eq!(
+            all,
+            format!("{DOC}One two three\n\nFour five\n\\end{{document}}\n")
+        );
+        assert_eq!(n, 3);
+        // lines 3-4 of the file are "One" and "two"
+        let (part, n) = unwrap_range(&text, Some((3, 4))).unwrap();
+        assert_eq!(
+            part,
+            format!("{DOC}One two\nthree\n\nFour\nfive\n\\end{{document}}\n")
+        );
+        assert_eq!(n, 1);
+        assert_eq!(unwrap_range(&text, Some((5, 5))), None);
+        assert_eq!(unwrap_range(&all, None), None);
     }
 }

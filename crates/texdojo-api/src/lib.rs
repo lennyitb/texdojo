@@ -431,6 +431,28 @@ pub struct TagRequest {
     pub rev: Option<String>,
 }
 
+/// POST /documents/{id}/unwrap: join hard-wrapped prose lines in a file's text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnwrapRequest {
+    /// The file's path in the document; only `.tex` files are joined.
+    pub path: String,
+    /// The text to join (the editor's buffer, saved or not).
+    pub text: String,
+    /// First and last line to join, 1-based and inclusive; the whole file when left out.
+    #[serde(default)]
+    pub from: Option<usize>,
+    #[serde(default)]
+    pub to: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnwrapResult {
+    /// The joined text, or the text as sent when nothing was joined.
+    pub text: String,
+    /// How many line breaks were removed.
+    pub joined: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoreRequest {
     pub rev: String,

@@ -18,7 +18,7 @@ use texdojo_api::{
     AddKey, ApiError, BuildRequest, CreateDocument, CreateIdentity, DepsStatus, Document,
     EndResult, Event, ExecRequest, FileList, Health, Identity, IdentityCreated, IdentityKind,
     ImageInfo, RestoreRequest, SaveRequest, SaveResult, SessionStatus, Stream, TagRequest,
-    UpdateDocument, UpdateIdentity, Version, WhoAmI, NDJSON,
+    UnwrapRequest, UnwrapResult, UpdateDocument, UpdateIdentity, Version, WhoAmI, NDJSON,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -84,6 +84,7 @@ pub fn router(state: SharedState) -> Router {
         .route("/documents/{id}/versions", get(versions))
         .route("/documents/{id}/diff", get(diff))
         .route("/documents/{id}/tags", post(tag))
+        .route("/documents/{id}/unwrap", post(unwrap_text))
         .route("/documents/{id}/restore", post(restore))
         .route("/documents/{id}/builds", post(build).get(list_builds))
         .route(
@@ -582,6 +583,34 @@ async fn diff(
     .await
     .map_err(|e| bad(format!("{e:#}")))?;
     Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
+}
+
+/// Joins hard-wrapped prose lines in the text the editor sends (`:Unwrap`), the
+/// owner's lines included, with the rules of the automatic unwrap (src/unwrap.rs).
+/// Nothing is saved: the editor puts the result in its buffer.
+async fn unwrap_text(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<UnwrapRequest>,
+) -> ApiResult<Json<UnwrapResult>> {
+    docs::load(&state, &c, &id).await?;
+    if !req.path.ends_with(".tex") {
+        return Err(bad("only .tex files can be unwrapped"));
+    }
+    let range = match (req.from, req.to) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a >= 1 && a <= b => Some((a, b)),
+        (Some(a), None) if a >= 1 => Some((a, a)),
+        _ => return Err(bad("from and to are 1-based lines, from <= to")),
+    };
+    Ok(Json(match crate::unwrap::unwrap_range(&req.text, range) {
+        Some((text, joined)) => UnwrapResult { text, joined },
+        None => UnwrapResult {
+            text: req.text,
+            joined: 0,
+        },
+    }))
 }
 
 async fn tag(

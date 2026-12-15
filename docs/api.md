@@ -21,6 +21,7 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | GET | `/documents/{id}/versions?limit=&author=&rev=` | History: `[{"commit", "parents", "author", "agent", "session", "message", "time", "tags", "build", "has_pdf", "boards_only"}]`. `boards_only`: every file the commit changed is a snippet board (`.snippets/`) |
 | GET | `/documents/{id}/diff?from=&to=` | Unified diff (text) |
 | POST | `/documents/{id}/tags` | **owner.** `{"name", "rev"?}` |
+| POST | `/documents/{id}/unwrap` | `{"path", "text", "from"?, "to"?}` → `{"text", "joined"}`: joins hard-wrapped prose lines in `text` (a `.tex` file's contents, saved or not) between lines `from` and `to` (1-based, inclusive; the whole text when left out), the owner's lines too, with the rules of the automatic unwrap, so the PDF doesn't change. Saves nothing. The editor's `:Unwrap` |
 | POST | `/documents/{id}/restore` | **owner.** `{"rev"}`: new commit with that version's files |
 | GET | `/documents/{id}/events` | The document's change feed, streamed until the client hangs up (see below) |
 

@@ -83,6 +83,10 @@ texdojo approve lab-report          # or --revoke
 
 Agents can request it in `texdojo.toml` but can't approve it. Turning it off clears the approval, so turning it back on needs a new one. Without approval, builds use TeX Live's restricted list and say so in the log.
 
+## Your house style
+
+Keep a style guide for Claude in a document with the short name `house-style`, in its `STYLE.md`: the look you want for documents, classes and one-off files. Claude chats in the editor get it in their instructions, and so does every MCP connection, so "in my usual style" means what the guide says. Edit the file to change it; the next chat or connection reads the new version. Guides over 24 KB are cut at a line break.
+
 ## Claude runs
 
 The server can run Claude itself, inside a session, with the Claude Agent SDK. You chat; Claude edits `/work` with Claude Code's shell and file tools and the `texdojo` helper; every turn becomes a commit and a build.

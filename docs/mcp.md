@@ -42,6 +42,10 @@ Each connection is an agent identity named after the connection, with `*` scope 
 
 Connections can't delete, restore, tag, approve shell escape, or manage identities. `create_document` is the one owner action they may take. A document a connection creates is added to its scope.
 
+## Your house style
+
+Keep a style guide for Claude in a document with the short name `house-style`, in its `STYLE.md`: the look you want for documents, classes and one-off files. Claude chats in the editor get it in their instructions, and so does every MCP connection, so "in my usual style" means what the guide says. Edit the file to change it; the next chat or connection reads the new version. Guides over 24 KB are cut at a line break.
+
 ## Manage connections
 
 ```sh

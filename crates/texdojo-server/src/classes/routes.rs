@@ -347,7 +347,7 @@ async fn dismiss_request(
 }
 
 async fn shelf(State(state): State<SharedState>) -> ApiResult<Json<Vec<SpecimenInfo>>> {
-    Ok(Json(super::specimens::shelf(&state, &[]).await?))
+    Ok(Json(super::specimens::shelf(&state, None, &[]).await?))
 }
 
 async fn specimen_list(
@@ -358,7 +358,7 @@ async fn specimen_list(
     let d = load_class(&state, &c, &name).await?;
     let all = db::list_documents(&state.db, false).await?;
     let info = super::info(&state, &d, &all).await?;
-    let shelf = super::specimens::shelf(&state, &info.specimens).await?;
+    let shelf = super::specimens::shelf(&state, Some(&d), &info.specimens).await?;
     // The class's own list first, in its order; then the rest of the shelf.
     let mut out: Vec<SpecimenInfo> = info
         .specimens

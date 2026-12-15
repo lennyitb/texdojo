@@ -64,7 +64,10 @@ Document classes are documents too (list_classes): NAME.cls plus test.tex, a tex
 section and CLASS.md, which says how that class is laid out; read it first. To work on a class: edit \
 the .cls with the file tools, then compile_specimens (ready-made sample documents: a two-column paper, \
 lab report, math, floats, bibliography, front matter, lists and code, a stress test, or any document) \
-and view_specimen the pages that changed; errors point at file:line in the class. Variants are option \
+and view_specimen the pages that changed; errors point at file:line in the class, and a part of a \
+specimen that fails in the class is skipped (reported, and boxed in the PDF) so the rest still shows. \
+If the class is for a kind of document the built-in specimens don't cover, write your own sample text \
+in .specimens/NAME.tex (CLASS.md says how) and build it by name. Variants are option \
 sets in [class] options or patch files in .variants/NAME.tex. Documents pick classes with \
 set_document_class, which pins a commit; they don't follow later class edits until updated. Ask for a \
 release with release_class; only the owner tags it.";

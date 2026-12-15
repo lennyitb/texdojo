@@ -138,9 +138,11 @@ their `texdojo.toml` (`[classes] NAME = "main"`); each one pins a commit in
    never add font files to this repo.
 2. Use the kernel's tools: `\DeclareKeys` and `\ProcessKeyOptions` for options,
    `\AddToHook` instead of patching internals, `\NeedsTeXFormat{LaTeX2e}[2024/11/01]`.
-3. Keep the specimen interface working: `\title`, `\author`, `\date`, `abstract`,
-   and `\affiliation`, `\keywords`, `\email` either defined here or left to the
-   specimens' `\providecommand` fallbacks.
+3. Keep the specimen interface working: `\title`, `\author` (with `\and`), `\date`,
+   `abstract`, and `\affiliation`, `\keywords`, `\email` either defined here or left
+   to the specimens' `\providecommand` fallbacks. A part of a specimen that fails in
+   this class is skipped and reported, so the rest still builds; read the skips, since
+   the fault can be the class's.
 4. Measure, don't eyeball: after each change build every specimen
    (`compile_specimens`, or `:Specimens` in the editor). A change that adds errors or
    overfull boxes on any specimen is not done.
@@ -148,7 +150,17 @@ their `texdojo.toml` (`[classes] NAME = "main"`); each one pins a commit in
    after the class, so it can `\renewcommand` or `\setlength` anything. One idea per
    variant, named for what differs ("columnsep 18pt", "small-caps heads"). Only fold a
    variant into the class when the owner picks it.
-6. Never edit specimens; ask for a new one if a case is missing.
+6. Don't edit the built-in specimens. When they don't cover what this class is for (a
+   recipe card, a poster, a letter, anything), write sample text of your own in
+   `.specimens/<name>.tex`: a first line `% Specimen: what it shows`, then a preamble
+   (no `\documentclass`) and `\begin{document}`...`\end{document}`. Load packages with
+   `\SpecimenUse{pkg,pkg}` (skips what the class already loaded or would clash with),
+   use `\SpecimenPara{1}`...`{12}` for filler prose, `\specimenfigure{w}{h}{label}` for
+   a placeholder figure, `\cite` with `\SpecimenBibliography` for references, and
+   `\SpecimenTheorems` for specimentheorem/lemma/definition. Split it with `\section`
+   or `% specimen-part: name` lines: those are the parts skipped on failure. Other
+   files it needs go next to it in `.specimens/`. It builds like the others, by name;
+   one named like a built-in replaces it for this class.
 7. Snapshots only carry class files (`.cls`, `.sty`, `.def`, `.cfg`, `.fd`, `.bst`,
    `.bbx`, `.cbx`, `.lua`, images); put helper code in a `.sty` or `.def`, not `.tex`.
 "#;

@@ -6,6 +6,11 @@
 //! `.variants/<name>.tex` loaded right after the class. Any document can be a specimen
 //! too: its own files and main file, with its `\documentclass` swapped for the class.
 //!
+//! A class document can carry its own specimens in `.specimens/<name>.tex` (with any
+//! files they use beside them), for documents the built-in shelf doesn't cover; one
+//! named like a built-in replaces it for that class. Every specimen goes through
+//! [`super::degrade`]: a part that fails is skipped and the rest still builds.
+//!
 //! Each build runs in its own container with the specimen's files at `/work`, the class
 //! (and what it requires) at `/classes/<name>`, and its output in
 //! `<class doc>/specimens/out/<variant>/<specimen>`. The PDF and a JSON summary of
@@ -24,7 +29,8 @@ use texdojo_api::{
 use texdojo_runner::{Mount, RunSpec, BUILDDIR, WORKDIR};
 use tracing::warn;
 
-use super::{Plan, Resolved, BASE_VARIANT};
+use super::degrade;
+use super::{Plan, Resolved, BASE_VARIANT, SPECIMENS_DIR};
 use crate::db::{self, DocRow};
 use crate::docs::{self, with_repo};
 use crate::gitrepo;
@@ -112,12 +118,62 @@ pub fn default_list() -> Vec<String> {
     SHELF.iter().map(|s| s.name.to_string()).collect()
 }
 
-pub fn is_builtin(name: &str) -> bool {
-    SHELF.iter().any(|s| s.name == name)
+/// A class's own specimens at a commit: name and description, from
+/// `.specimens/<name>.tex` (the description is its first `% Specimen:` comment).
+pub fn own(repo: &git2::Repository, commit: Oid) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for path in gitrepo::list_files(repo, Some(commit))?.keys() {
+        let Some(n) = path
+            .strip_prefix(&format!("{SPECIMENS_DIR}/"))
+            .and_then(|p| p.strip_suffix(".tex"))
+        else {
+            continue;
+        };
+        if n.contains('/') || !valid_part(n) || SHARED.iter().any(|(f, _)| *f == format!("{n}.tex"))
+        {
+            continue;
+        }
+        let text = gitrepo::read_file(repo, commit, path)?.unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        let desc = text
+            .lines()
+            .take_while(|l| l.trim_start().starts_with('%'))
+            .map(|l| l.trim_start().trim_start_matches('%').trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let desc = desc
+            .strip_prefix("Specimen:")
+            .unwrap_or(&desc)
+            .trim()
+            .to_string();
+        out.push((n.to_string(), desc));
+    }
+    Ok(out)
 }
 
-/// The shelf, plus the documents a class lists as specimens.
-pub async fn shelf(state: &SharedState, extra: &[String]) -> Result<Vec<SpecimenInfo>> {
+/// What a class builds by default: its `[class] specimens` list (every built-in one
+/// when empty), then its own specimens that the list leaves out.
+pub fn listed(repo: &git2::Repository, commit: Oid, list: Vec<String>) -> Result<Vec<String>> {
+    let mut out = if list.is_empty() {
+        default_list()
+    } else {
+        list
+    };
+    for (n, _) in own(repo, commit)? {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// The shelf (with a class's own specimens, when given), plus the documents a class
+/// lists as specimens.
+pub async fn shelf(
+    state: &SharedState,
+    class: Option<&DocRow>,
+    extra: &[String],
+) -> Result<Vec<SpecimenInfo>> {
     let mut out: Vec<SpecimenInfo> = SHELF
         .iter()
         .map(|s| SpecimenInfo {
@@ -127,7 +183,29 @@ pub async fn shelf(state: &SharedState, extra: &[String]) -> Result<Vec<Specimen
             source: "builtin".into(),
         })
         .collect();
-    for n in extra.iter().filter(|n| !is_builtin(n)) {
+    if let Some(c) = class.filter(|c| c.head.is_some()) {
+        let id = c.id.clone();
+        let mine = with_repo(state, &id, move |repo| match gitrepo::head(repo)? {
+            Some(h) => own(repo, h),
+            None => Ok(vec![]),
+        })
+        .await?;
+        for (n, desc) in mine {
+            out.retain(|s| s.name != n);
+            out.push(SpecimenInfo {
+                title: n.clone(),
+                description: if desc.is_empty() {
+                    "Written for this class".into()
+                } else {
+                    desc
+                },
+                name: n,
+                source: "class".into(),
+            });
+        }
+    }
+    let known: Vec<String> = out.iter().map(|s| s.name.clone()).collect();
+    for n in extra.iter().filter(|n| !known.contains(n)) {
         if let Some(d) = db::get_document(&state.db, n).await? {
             out.push(SpecimenInfo {
                 name: d.slug.clone(),
@@ -441,25 +519,26 @@ pub async fn build(
     let _g = lock.lock().await;
     let want = req.commit.clone();
     let id = class.id.clone();
-    let (commit, variants, manifest_bytes) = with_repo(state, &id, move |repo| {
+    let (commit, variants, manifest, listed) = with_repo(state, &id, move |repo| {
         let c = match want {
             Some(w) => gitrepo::resolve(repo, &w)?,
             None => gitrepo::head(repo)?.context("the class has no commits yet")?,
         };
+        let manifest = Manifest::from_file(gitrepo::read_file(repo, c, manifest::FILE)?.as_deref())
+            .unwrap_or_default();
+        let list = manifest
+            .class
+            .as_ref()
+            .map(|c| c.specimens.clone())
+            .unwrap_or_default();
         Ok((
             c,
             super::variants(repo, c)?,
-            gitrepo::read_file(repo, c, manifest::FILE)?,
+            manifest,
+            listed(repo, c, list)?,
         ))
     })
     .await?;
-    let manifest = Manifest::from_file(manifest_bytes.as_deref()).unwrap_or_default();
-    let listed = manifest
-        .class
-        .as_ref()
-        .map(|c| c.specimens.clone())
-        .filter(|l| !l.is_empty())
-        .unwrap_or_else(default_list);
     let (variants, specimens) = pick(req, &variants, &listed)?;
 
     // The class itself, and what it requires, mounted the way documents see them.
@@ -521,6 +600,18 @@ pub async fn build(
     Ok(out)
 }
 
+/// How many times a build is repeated with failing parts skipped.
+const SKIP_ROUNDS: usize = 3;
+
+/// Where a specimen's text comes from.
+enum Source {
+    /// The class's own `.specimens/<name>.tex`, with the other files there.
+    Own(Vec<u8>),
+    Builtin(&'static Shelf),
+    /// A document, its class swapped.
+    Document,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_one(
     state: &SharedState,
@@ -549,18 +640,27 @@ async fn build_one(
         }
     }
 
-    // The variant's patch, from the class document at the commit built.
-    let patch = match &variant.path {
-        Some(p) => {
-            let (cid, p) = (class.id.clone(), p.clone());
-            let data = with_repo(state, &cid, move |repo| {
-                gitrepo::read_file(repo, commit, &p)
-            })
-            .await?
-            .context("the variant's file is gone")?;
-            Some(data)
-        }
-        None => None,
+    // The variant's patch and the class's own specimen, from the class document at
+    // the commit built.
+    let (cid, vpath, own_path) = (
+        class.id.clone(),
+        variant.path.clone(),
+        format!("{SPECIMENS_DIR}/{specimen}.tex"),
+    );
+    let (patch, own_text) = with_repo(state, &cid, move |repo| {
+        let patch = match &vpath {
+            Some(p) => {
+                Some(gitrepo::read_file(repo, commit, p)?.context("the variant's file is gone")?)
+            }
+            None => None,
+        };
+        Ok((patch, gitrepo::read_file(repo, commit, &own_path)?))
+    })
+    .await?;
+    let source = match (own_text, SHELF.iter().find(|s| s.name == specimen)) {
+        (Some(t), _) => Source::Own(t),
+        (None, Some(sh)) => Source::Builtin(sh),
+        (None, None) => Source::Document,
     };
     let write = |name: &str, data: &[u8]| -> Result<()> {
         let p = input.join(name);
@@ -569,49 +669,72 @@ async fn build_one(
         Ok(())
     };
 
-    if let Some(sh) = SHELF.iter().find(|s| s.name == specimen) {
-        for (n, t) in SHARED {
-            write(n, t.as_bytes())?;
+    // `file` is the one that is skipped part by part; `text` is what it holds.
+    let (file, text) = match &source {
+        Source::Builtin(_) | Source::Own(_) => {
+            for (n, t) in SHARED {
+                write(n, t.as_bytes())?;
+            }
+            if let Source::Own(_) = source {
+                // Everything else in .specimens/, at the same paths under /work.
+                let (cid, dir) = (class.id.clone(), input.clone());
+                with_repo(state, &cid, move |repo| {
+                    gitrepo::for_each_file(repo, commit, |path, data, _| {
+                        let Some(rel) = path
+                            .strip_prefix(&format!("{SPECIMENS_DIR}/"))
+                            .and_then(texdojo_api::safe_rel_path)
+                        else {
+                            return Ok(());
+                        };
+                        let dest = dir.join(&rel);
+                        if let Some(parent) = dest.parent() {
+                            crate::workspace::create_dir(parent, own)?;
+                        }
+                        std::fs::write(&dest, data)?;
+                        own.apply(&dest);
+                        Ok(())
+                    })
+                })
+                .await?;
+            }
+            let file = format!("{specimen}.tex");
+            let text = match &source {
+                Source::Own(t) => without_documentclass(&String::from_utf8_lossy(t)),
+                Source::Builtin(sh) => sh.text.to_string(),
+                Source::Document => unreachable!(),
+            };
+            write(
+                DRIVER,
+                driver(&class.slug, &variant.options, patch.is_some(), &file).as_bytes(),
+            )?;
+            (file, text)
         }
-        write(&format!("{}.tex", sh.name), sh.text.as_bytes())?;
-        write(
-            DRIVER,
-            driver(
-                &class.slug,
-                &variant.options,
-                patch.is_some(),
-                &format!("{}.tex", sh.name),
-            )
-            .as_bytes(),
-        )?;
-    } else {
-        // A document as a specimen: its files at its head, its class swapped.
-        let doc = db::get_document(&state.db, specimen)
+        Source::Document => {
+            // A document as a specimen: its files at its head, its class swapped.
+            let doc = db::get_document(&state.db, specimen)
+                .await?
+                .with_context(|| format!("no specimen or document named {specimen}"))?;
+            let head = doc
+                .head
+                .as_deref()
+                .and_then(|h| Oid::from_str(h).ok())
+                .context("the document has no commits yet")?;
+            let (did, dir, main) = (doc.id.clone(), input.clone(), doc.main.clone());
+            let main_text = with_repo(state, &did, move |repo| {
+                gitrepo::export(repo, head, &dir, own)?;
+                gitrepo::read_file(repo, head, &main)
+            })
             .await?
-            .with_context(|| format!("no specimen or document named {specimen}"))?;
-        let head = doc
-            .head
-            .as_deref()
-            .and_then(|h| Oid::from_str(h).ok())
-            .context("the document has no commits yet")?;
-        let (did, dir, main) = (doc.id.clone(), input.clone(), doc.main.clone());
-        let main_text = with_repo(state, &did, move |repo| {
-            gitrepo::export(repo, head, &dir, own)?;
-            gitrepo::read_file(repo, head, &main)
-        })
-        .await?
-        .context("the document's main file is missing")?;
-        write(
-            DRIVER,
-            document_driver(
+            .context("the document's main file is missing")?;
+            let text = document_driver(
                 &String::from_utf8_lossy(&main_text),
                 &class.slug,
                 &variant.options,
                 patch.is_some(),
-            )
-            .as_bytes(),
-        )?;
-    }
+            );
+            (DRIVER.to_string(), text)
+        }
+    };
     if let Some(p) = &patch {
         write(VARIANT_FILE, p)?;
     }
@@ -624,7 +747,11 @@ async fn build_one(
             texdojo_api::CLASSES_DIR,
         ),
     ];
-    let cmd = texdojo_runner::compile_command(class.engine(), DRIVER, false, false);
+    // No -halt-on-error: one run reports every failing part, not just the first.
+    let cmd: Vec<String> = texdojo_runner::compile_command(class.engine(), DRIVER, false, false)
+        .into_iter()
+        .filter(|a| a != "-halt-on-error")
+        .collect();
     let spec = RunSpec::tex(
         image,
         &state.cfg.run_user,
@@ -632,11 +759,29 @@ async fn build_one(
         mounts,
         cmd,
     );
-    let outcome = {
-        let _slot = crate::boards::build::SLOTS.acquire().await?;
-        texdojo_runner::run(&state.docker, &spec, |_| {}).await?
+
+    let mut dg = degrade::Degrader::new(&file, &text);
+    let mut round = 0;
+    let (outcome, log) = loop {
+        write(&file, dg.current().as_bytes())?;
+        // A failed run's aux files can break the next one.
+        if round > 0 {
+            clear_dir(&out);
+        }
+        let outcome = {
+            let _slot = crate::boards::build::SLOTS.acquire().await?;
+            texdojo_runner::run(&state.docker, &spec, |_| {}).await?
+        };
+        let log = std::fs::read_to_string(out.join("specimen.log")).unwrap_or_default();
+        if outcome.success() || outcome.timed_out || outcome.oom_killed || round >= SKIP_ROUNDS {
+            break (outcome, log);
+        }
+        if !dg.learn(&problems(&log).0) {
+            break (outcome, log);
+        }
+        round += 1;
     };
-    let log = std::fs::read_to_string(out.join("specimen.log")).unwrap_or_default();
+
     let (mut errors, warnings, boxes) = problems(&log);
     if outcome.timed_out {
         errors.push(SpecimenProblem {
@@ -656,19 +801,21 @@ async fn build_one(
     let keep = pdf_dir(state, &class.id, &variant.name);
     std::fs::create_dir_all(&keep)?;
     let kept = keep.join(format!("{specimen}.pdf"));
-    let pages = if outcome.success() && pdf.is_file() {
+    let _ = std::fs::remove_file(&kept);
+    // A PDF that TeX made in spite of errors is kept too: it still shows the class.
+    let pages = if pdf.is_file() && !outcome.timed_out {
         std::fs::copy(&pdf, &kept)?;
         page_count(&kept).unwrap_or(0)
     } else {
-        if errors.is_empty() {
-            errors.push(SpecimenProblem {
-                page: None,
-                at: None,
-                message: last_lines(&log, 6),
-            });
-        }
         0
     };
+    if !outcome.success() && errors.is_empty() {
+        errors.push(SpecimenProblem {
+            page: None,
+            at: None,
+            message: last_lines(&log, 6),
+        });
+    }
     Ok(SpecimenResult {
         specimen: specimen.to_string(),
         variant: variant.name.clone(),
@@ -679,8 +826,37 @@ async fn build_one(
         errors,
         warnings,
         boxes,
+        skipped: dg.skipped(),
         built_at: db::now(),
     })
+}
+
+/// A class's own specimen with any `\documentclass` line commented out (the driver
+/// loads the class), keeping line numbers.
+fn without_documentclass(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|l| {
+            if l.trim_start().starts_with("\\documentclass") {
+                format!("% {l}")
+            } else {
+                l.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Empties a folder, keeping the folder.
+fn clear_dir(dir: &Path) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+        }
+    }
 }
 
 fn page_count(pdf: &Path) -> Option<u32> {
@@ -712,6 +888,14 @@ mod tests {
         assert_eq!(
             d,
             "% r\n\\documentclass[11pt,draft]{twocol}\n\\input{texdojo-variant.tex}\n\\begin{document}x\\end{document}\n"
+        );
+    }
+
+    #[test]
+    fn own_specimens_lose_their_documentclass() {
+        assert_eq!(
+            without_documentclass("\\documentclass[a]{x}\n\\begin{document}\n"),
+            "% \\documentclass[a]{x}\n\\begin{document}\n"
         );
     }
 

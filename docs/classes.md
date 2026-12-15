@@ -42,6 +42,30 @@ document can be a specimen too (give its slug): its `\documentclass` is swapped
 for the class. Specimen builds report errors as `file:line` in the class,
 warnings, and overfull/underfull boxes.
 
+**Written for the class.** A class document can hold its own specimens in
+`.specimens/NAME.tex`, for kinds of document the built-in ones don't cover (Claude
+writes these when it needs them; see the class's `CLASS.md`). They're built with the
+others by default; one named like a built-in replaces it for that class. Other files
+in `.specimens/` are copied next to them.
+
+**Working in any class.** Specimens don't load packages or define environments
+themselves. A small interface, loaded right after the class, gives them
+`\SpecimenUse{pkg,...}` (loads a package unless the class has it or it would clash,
+such as `amssymb` under `unicode-math`), `\SpecimenTheorems` (the class's own
+theorem environments when they are `\newtheorem` ones, TeX dojo's otherwise),
+`\SpecimenBibliography` (biblatex, natbib or plain BibTeX, whichever the class uses),
+`\SpecimenPara{n}` and `\specimenfigure`, plus fallbacks for `\affiliation`,
+`\email`, `\keywords` and `abstract`.
+
+**Partial builds.** A specimen is split into parts at `\section` and
+`% specimen-part: NAME` lines (what comes before the first is the opening). When a
+part fails in the class, it is replaced by a "skipped" box and the specimen is built
+again, up to three times; a failing preamble line is commented out. A failing title
+block is first tried with `\and` and `\thanks` taken out of the author list. Skipped
+parts are reported with the error that caused them, since the fault can still be the
+class's. Errors in the class file itself are never skipped. A PDF that TeX made in
+spite of errors is kept too.
+
 ```sh
 texdojo class specimens twocol --variants all --pdf out/
 ```

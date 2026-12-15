@@ -1587,6 +1587,10 @@ pub struct SpecimenResult {
     pub warnings: Vec<SpecimenProblem>,
     /// Overfull and underfull boxes.
     pub boxes: Vec<SpecimenProblem>,
+    /// Parts of the specimen left out because they failed in this class: `at` is the
+    /// line that failed, `message` names the part and the error.
+    #[serde(default)]
+    pub skipped: Vec<SpecimenProblem>,
     pub built_at: String,
 }
 

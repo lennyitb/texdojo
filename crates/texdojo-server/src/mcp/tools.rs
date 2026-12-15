@@ -242,7 +242,7 @@ pub fn definitions() -> Vec<Value> {
         json!({
             "name": "compile_specimens",
             "title": "Compile class specimens",
-            "description": "Builds sample documents (specimens: two-column-paper, lab-report, math, floats, bibliography, front-matter, lists-code, stress, or any document's slug) with a class, for one or more variants, and reports pages, errors (as file:line in the class), warnings and overfull/underfull boxes. Look at pages with view_specimen.",
+            "description": "Builds sample documents (specimens: two-column-paper, lab-report, math, floats, bibliography, front-matter, lists-code, stress, the class's own .specimens/NAME.tex, or any document's slug) with a class, for one or more variants, and reports pages, errors (as file:line in the class), warnings, overfull/underfull boxes and the parts of a specimen that were skipped because they failed in this class (the rest still builds). Look at pages with view_specimen. A build that runs past about 45 s carries on in the background: the reply says which finished, and view_specimen shows the rest when they're done. When the built-in specimens don't fit what the class is for (a recipe card, a poster, a letter), write your own in .specimens/NAME.tex: a preamble (no \\documentclass) and a document body, see CLASS.md.",
             "inputSchema": {"type": "object", "properties": {
                 "class": {"type": "string", "description": "The class name."},
                 "specimens": {"type": "array", "items": {"type": "string"}, "description": "Default: the class's own list from [class] specimens."},
@@ -1609,6 +1609,9 @@ fn problem_lines(kind: &str, ps: &[texdojo_api::SpecimenProblem], most: usize, o
     }
 }
 
+/// How long compile_specimens waits before leaving a build to run in the background.
+const SPECIMEN_WAIT: Duration = Duration::from_secs(45);
+
 async fn compile_specimens(
     state: &SharedState,
     caller: &Caller,
@@ -1621,9 +1624,28 @@ async fn compile_specimens(
         variants: strings(args, "variants"),
         commit: None,
     };
-    let rs = crate::classes::specimens::build(state, &class, &req)
-        .await
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    // Past the client's patience the build carries on in the background; results are
+    // kept as each specimen finishes.
+    let started = crate::db::now();
+    let job = {
+        let (state, class) = (state.clone(), class.clone());
+        tokio::spawn(async move { crate::classes::specimens::build(&state, &class, &req).await })
+    };
+    let (rs, pending) = match tokio::time::timeout(SPECIMEN_WAIT, job).await {
+        Ok(joined) => (
+            joined
+                .map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?,
+            false,
+        ),
+        Err(_) => (
+            crate::classes::specimens::results(state, &class.id)
+                .into_iter()
+                .filter(|r| r.built_at >= started)
+                .collect(),
+            true,
+        ),
+    };
     let mut out = String::new();
     let mut failed = 0;
     for r in &rs {
@@ -1645,12 +1667,14 @@ async fn compile_specimens(
             r.boxes.len(),
             if r.boxes.len() == 1 { "" } else { "es" },
         ));
+        problem_lines("skipped", r.skipped.as_slice(), 6, &mut out);
         problem_lines("error", &r.errors, 8, &mut out);
         problem_lines("warning", &r.warnings, 4, &mut out);
         problem_lines("box", &r.boxes, 3, &mut out);
     }
     let head = format!(
-        "Built {} specimen{} of {} at {}{}.\n",
+        "{} {} specimen{} of {} at {}{}.\n",
+        if pending { "So far, built" } else { "Built" },
         rs.len(),
         if rs.len() == 1 { "" } else { "s" },
         class.slug,
@@ -1661,7 +1685,16 @@ async fn compile_specimens(
             String::new()
         }
     );
-    Ok(ToolResult::text(clip(&format!("{head}{out}"))))
+    let tail = if pending {
+        "\nThe rest are still building in the background (one build at a time per class). \
+         Don't start them again: wait, then view_specimen them; a specimen not built yet says so.\n"
+    } else if rs.iter().any(|r| !r.skipped.is_empty()) {
+        "\nSkipped parts failed in this class and were left out (a box marks each in the PDF). \
+         The error may still be the class's: check the line it names.\n"
+    } else {
+        ""
+    };
+    Ok(ToolResult::text(clip(&format!("{head}{out}{tail}"))))
 }
 
 async fn view_specimen(

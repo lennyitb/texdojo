@@ -105,6 +105,10 @@ mod tests {
         let t = trim(long);
         assert!(t.len() < MAX_BYTES + 200);
         assert!(t.contains("is cut here"));
-        assert!(t.split("\n\n[The rest").next().unwrap().ends_with(&"é".repeat(50)));
+        assert!(t
+            .split("\n\n[The rest")
+            .next()
+            .unwrap()
+            .ends_with(&"é".repeat(50)));
     }
 }

@@ -389,6 +389,18 @@ pub struct SyncHeader {
 /// Path of the sync header inside an upload.
 pub const SYNC_HEADER: &str = ".texdojo/sync.json";
 
+/// The editors' comment threads, kept in the document beside its source. The only file under
+/// `.texdojo` that an upload may change.
+pub const COMMENTS: &str = ".texdojo/comments.json";
+
+/// `safe_rel_path` for a document's own files, which include its comment threads.
+pub fn upload_path(path: &str) -> Option<PathBuf> {
+    if path == COMMENTS {
+        return Some(COMMENTS.into());
+    }
+    safe_rel_path(path)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncResult {
     pub written: usize,
@@ -1309,6 +1321,9 @@ mod tests {
         assert!(safe_rel_path("").is_none());
         assert!(safe_rel_path(".").is_none());
         assert!(safe_rel_path(".texdojo/env.json").is_none());
+        assert!(upload_path(".texdojo/env.json").is_none());
+        assert!(safe_rel_path(COMMENTS).is_none());
+        assert_eq!(upload_path(COMMENTS), Some(PathBuf::from(COMMENTS)));
         assert!(safe_rel_path("a\\b").is_none());
     }
 

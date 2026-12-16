@@ -7,8 +7,8 @@ use anyhow::{bail, Context, Result};
 use axum::http::StatusCode;
 use git2::Oid;
 use texdojo_api::{
-    safe_rel_path, slugify, valid_slug, CreateDocument, Document, Engine, ShellEscape, SyncHeader,
-    SyncResult, SYNC_HEADER,
+    safe_rel_path, slugify, upload_path, valid_slug, CreateDocument, Document, Engine, ShellEscape,
+    SyncHeader, SyncResult, SYNC_HEADER,
 };
 use tracing::{info, warn};
 
@@ -378,7 +378,7 @@ fn read_upload(body: &[u8]) -> Result<(SyncHeader, Vec<NewFile>)> {
         if !kind.is_file() {
             bail!("{path}: only regular files can be uploaded");
         }
-        let Some(rel) = safe_rel_path(&path) else {
+        let Some(rel) = upload_path(&path) else {
             bail!("{path}: invalid path");
         };
         let executable = entry
@@ -395,7 +395,7 @@ fn read_upload(body: &[u8]) -> Result<(SyncHeader, Vec<NewFile>)> {
         });
     }
     for d in &header.delete {
-        if safe_rel_path(d).is_none() {
+        if upload_path(d).is_none() {
             bail!("{d}: invalid path");
         }
     }
@@ -793,6 +793,44 @@ mod autosave_tests {
             .unwrap()
             .unwrap();
         String::from_utf8(b).unwrap()
+    }
+
+    #[tokio::test]
+    async fn comment_threads_save_with_the_document() {
+        let (state, _dir) = crate::test_state(|_| {}).await;
+        let owner = crate::auth::owner(&state).await;
+        let d = create(
+            &state,
+            &owner,
+            CreateDocument {
+                title: "Roll".into(),
+                slug: Some("roll".into()),
+                engine: None,
+                main: None,
+                tags: vec![],
+                template: Some("empty".into()),
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("create"));
+        DOC.with(|c| *c.borrow_mut() = d.id.clone());
+        let threads = [
+            ("main.tex", "new\n"),
+            (texdojo_api::COMMENTS, "{\"threads\":[]}\n"),
+        ];
+        let base = d.head.clone().unwrap();
+        let r = save(&state, &owner, &base, true, true, &threads)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let commit = r.commit.unwrap();
+        assert_eq!(
+            text(&state, &commit, texdojo_api::COMMENTS).await,
+            threads[1].1
+        );
+        let other = [(".texdojo/env.json", "{}")];
+        assert!(save(&state, &owner, &commit, true, true, &other)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

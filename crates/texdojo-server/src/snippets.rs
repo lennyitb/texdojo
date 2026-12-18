@@ -421,7 +421,7 @@ pub async fn record(
 
 // ------------------------------------------------------------------ cropping and export
 
-fn page_box(doc: &lopdf::Document, id: lopdf::ObjectId) -> Option<[f64; 4]> {
+pub(crate) fn page_box(doc: &lopdf::Document, id: lopdf::ObjectId) -> Option<[f64; 4]> {
     // MediaBox may be inherited from the page tree
     let mut cur = doc.get_dictionary(id).ok()?;
     loop {

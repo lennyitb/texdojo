@@ -15,6 +15,7 @@ mod events;
 mod gitrepo;
 mod image;
 mod layers;
+mod locate;
 mod manifest;
 mod mcp;
 mod mirror;

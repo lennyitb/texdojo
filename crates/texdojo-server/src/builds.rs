@@ -215,6 +215,7 @@ async fn reuse(
         std::fs::copy(&from, &tmp)?;
         std::fs::rename(&tmp, dir.join(&rel))?;
     }
+    crate::locate::copy_kept(&dir, &last.commit_sha, &commit_s);
     let build_id = db::new_id();
     db::insert_build(&state.db, &build_id, &doc.id, &commit_s).await?;
     let on_main = crate::activity::on_main(state, &doc.id, commit).await;
@@ -484,6 +485,7 @@ async fn run_build(
             std::fs::write(&tmp, &pdf)?;
             std::fs::rename(&tmp, &dest)?;
             pdf_path = Some(format!("pdfs/{commit_s}.pdf"));
+            crate::locate::keep(&dir, &build_dir, &stem, &commit_s);
         }
     }
     if snippet_mode && pdf_path.is_some() {
@@ -587,6 +589,7 @@ pub async fn prune_pdfs(state: &SharedState, doc_id: &str) -> Result<()> {
         }
         let _ = std::fs::remove_file(pdfs.join(format!("{c}.pdf")));
         let _ = std::fs::remove_file(pdfs.join(format!("{c}.snippets.json")));
+        crate::locate::drop_kept(&state.cfg.doc_dir(doc_id), &c);
         db::clear_pdf(&state.db, doc_id, &c).await?;
     }
     Ok(())

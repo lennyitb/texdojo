@@ -25,6 +25,19 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | POST | `/documents/{id}/restore` | **owner.** `{"rev"}`: new commit with that version's files |
 | GET | `/documents/{id}/events` | The document's change feed, streamed until the client hangs up (see below) |
 
+### Spelling
+
+American English, checked by Aspell on the server (the `aspell` and `aspell-en` packages; without them every word passes and `available` is false). British spellings count as errors. A document's own words are in its `texdojo.toml` under `[spell] words = [...]`; each person's own words are in `<data dir>/spell/<identity>.txt`.
+
+| Method | Path | Body → answer |
+|---|---|---|
+| POST | `/documents/{id}/spell/check` | `{"words": [...]}` (at most 5000) → `{"available", "unknown": [{"word", "british"?}]}`. `british` is the American spelling of a British one. The document's and the caller's own words pass |
+| POST | `/documents/{id}/spell/suggest` | `{"word"}` → `{"suggestions": [...], "british"?}`, best first (Aspell's bad-spellers mode) |
+| POST | `/documents/{id}/spell/ask` | `{"word", "sentence"}` → `{"word"}`: Claude Haiku's guess at the word meant, from the sentence, or `null` (no credential, no guess) |
+| POST | `/documents/{id}/spell/words` | `{"word", "scope": "document" \| "personal", "remove"?}` → `{"scope", "words", "commit"?}`. A document word is a commit on main changing `texdojo.toml` |
+
+Agents can't commit new misspellings to a `.tex` file's prose (lines they added; words already in the file pass). MCP `write_file` and `edit_file` refuse such an edit; an MCP `shell` call's changes stay uncommitted until they are fixed; a chat turn's agent is told after each edit and can't end its turn while some remain (it gives up after three tries). agentd asks the model gateway's `POST /texdojo/spell` with its run token.
+
 ### Autosave
 
 The editor saves on its own a second or two after you pause. Each of those saves sets `"autosave": true`, and they fold into one rolling commit instead of hundreds:

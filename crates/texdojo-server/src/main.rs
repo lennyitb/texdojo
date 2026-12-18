@@ -20,6 +20,7 @@ mod mcp;
 mod mirror;
 mod sessions;
 mod snippets;
+mod spell;
 mod ssh;
 mod style;
 mod unwrap;
@@ -73,6 +74,8 @@ pub struct AppState {
     pub snippet_spares: snippets::Spares,
     /// Builds asked for and running, their live logs, notes for agents.
     pub activity: activity::Activity,
+    /// The spell checker (Aspell, started on first use).
+    pub spell: spell::Speller,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -189,6 +192,7 @@ async fn main() -> Result<()> {
         doc_events: events::bus(),
         snippet_spares: Default::default(),
         activity: Default::default(),
+        spell: Default::default(),
     });
 
     if state.cfg.token.is_none() {
@@ -335,6 +339,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         doc_events: events::bus(),
         snippet_spares: Default::default(),
         activity: Default::default(),
+        spell: Default::default(),
     });
     (state, dir)
 }

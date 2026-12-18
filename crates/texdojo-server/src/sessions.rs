@@ -778,19 +778,32 @@ pub async fn save_with(
     trailers: Vec<(String, String)>,
     merge_parent: Option<Oid>,
 ) -> Result<(Oid, bool)> {
-    save_report(state, s, message, trailers, merge_parent)
+    save_report(state, s, message, trailers, merge_parent, false)
         .await
-        .map(|(tip, committed, _)| (tip, committed))
+        .map(|r| (r.tip, r.committed))
 }
 
-/// `save_with`, also naming the files whose hard-wrapped lines it joined.
+/// What a save did.
+pub struct SaveReport {
+    pub tip: Oid,
+    pub committed: bool,
+    /// Files whose hard-wrapped lines it joined.
+    pub unwrapped: Vec<String>,
+    /// With the spelling guard on: the new misspellings that kept it from committing.
+    pub typos: Vec<crate::spell::guard::Typo>,
+}
+
+/// `save_with`, also naming the files whose hard-wrapped lines it joined. With
+/// `spell_guard`, a change that adds misspellings to prose is not committed: the
+/// report names them, and /work keeps the change.
 pub async fn save_report(
     state: &SharedState,
     s: &SessionRow,
     message: Option<&str>,
     trailers: Vec<(String, String)>,
     merge_parent: Option<Oid>,
-) -> Result<(Oid, bool, Vec<String>)> {
+    spell_guard: bool,
+) -> Result<SaveReport> {
     let doc = db::get_document(&state.db, &s.document_id)
         .await?
         .context("document gone")?;
@@ -807,26 +820,48 @@ pub async fn save_report(
     let msg = message
         .map(str::to_string)
         .unwrap_or_else(|| "Session save".into());
-    let (tip, committed, unwrapped) = with_repo(state, &doc.id, move |repo| {
+    let st = state.clone();
+    let (tip, committed, unwrapped, typos) = with_repo(state, &doc.id, move |repo| {
         let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
         let unwrapped = if unwrap {
             unwrap_files(repo, tip, &mut files.files)
         } else {
             Vec::new()
         };
+        if spell_guard {
+            let typos = crate::spell::guard::files_typos(
+                &st.spell,
+                &st.cfg.data_dir,
+                repo,
+                tip,
+                &files.files,
+            );
+            if !typos.is_empty() {
+                return Ok((tip, false, unwrapped, typos));
+            }
+        }
         let tree = save_tree(repo, tip, &files)?;
         // a resolve turn: the commit merges main into the branch
         let parents: Vec<Oid> = std::iter::once(tip).chain(merge_parent).collect();
         if gitrepo::tree_of(repo, tip)? == tree && merge_parent.is_none() {
-            return Ok((tip, false, unwrapped));
+            return Ok((tip, false, unwrapped, Vec::new()));
         }
         Ok((
             gitrepo::commit(repo, &bref, Some(tip), &parents, tree, &author, &msg)?,
             true,
             unwrapped,
+            Vec::new(),
         ))
     })
     .await?;
+    {
+        let mut held = state.spell.held.lock().unwrap();
+        if typos.is_empty() {
+            held.remove(&s.id);
+        } else {
+            held.insert(s.id.clone());
+        }
+    }
     let joined: Vec<String> = unwrapped.iter().map(|f| f.path.clone()).collect();
     if !unwrapped.is_empty() {
         // /work matches the commit again, so the next read doesn't see the wrapped lines
@@ -840,7 +875,37 @@ pub async fn save_report(
     if committed {
         db::session_commit(&state.db, &s.id, &tip.to_string()).await?;
     }
-    Ok((tip, committed, joined))
+    Ok(SaveReport {
+        tip,
+        committed,
+        unwrapped: joined,
+        typos,
+    })
+}
+
+/// New misspellings in a session's working copy since its last commit (for a chat
+/// turn's agent, which is told about them before its turn may end).
+pub async fn work_typos(state: &SharedState, sid: &str) -> Result<Vec<crate::spell::guard::Typo>> {
+    let s = db::get_session(&state.db, sid)
+        .await?
+        .context("no such session")?;
+    let doc = db::get_document(&state.db, &s.document_id)
+        .await?
+        .context("document gone")?;
+    let files = read_work(state, &s, &doc.main).await?;
+    let bref = branch_ref(&s.id);
+    let st = state.clone();
+    with_repo(state, &doc.id, move |repo| {
+        let tip = gitrepo::ref_tip(repo, &bref)?.context("the session branch is gone")?;
+        Ok(crate::spell::guard::files_typos(
+            &st.spell,
+            &st.cfg.data_dir,
+            repo,
+            tip,
+            &files.files,
+        ))
+    })
+    .await
 }
 
 /// Ends a session: saves, merges or flags the branch, and removes the container.

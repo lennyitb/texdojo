@@ -56,6 +56,54 @@ function userMessage(text) {
   return { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, session_id: '' };
 }
 
+// Spelling: TeX dojo won't let Claude leave new misspellings in the document's prose
+// (src/spell/guard.rs). After a change it says which words; a turn can't end while
+// some remain, though after a few tries it lets go rather than loop.
+const SPELL_TOOLS = 'Edit|Write|MultiEdit|NotebookEdit|Bash';
+const SPELL_STOP_TRIES = 3;
+let spellStops = 0;
+async function spelling() {
+  const base = process.env.ANTHROPIC_BASE_URL;
+  if (!base) return null;
+  try {
+    const r = await fetch(base.replace(/\/$/, '') + '/texdojo/spell', {
+      method: 'POST',
+      headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY || '' },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) return null;
+    return (await r.json()).message || null;
+  } catch {
+    return null;
+  }
+}
+const hooks = {
+  PostToolUse: [
+    {
+      matcher: SPELL_TOOLS,
+      hooks: [
+        async () => {
+          const message = await spelling();
+          return message ? { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: message } } : {};
+        },
+      ],
+    },
+  ],
+  Stop: [
+    {
+      hooks: [
+        async () => {
+          if (spellStops >= SPELL_STOP_TRIES) return {};
+          const message = await spelling();
+          if (!message) return {};
+          spellStops++;
+          return { decision: 'block', reason: message };
+        },
+      ],
+    },
+  ],
+};
+
 const disallowed = ['WebFetch', 'CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup', 'RemoteTrigger'];
 if (!cfg.webSearch) disallowed.push('WebSearch');
 
@@ -72,6 +120,7 @@ const q = query({
     allowDangerouslySkipPermissions: true,
     settingSources: [],
     disallowedTools: disallowed,
+    hooks,
     systemPrompt: { type: 'preset', preset: 'claude_code', append: cfg.systemAppend || '' },
     // LaTeX builds run long: keep commands in the foreground for up to 10 minutes
     env: { ...process.env, BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000' },
@@ -88,6 +137,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   }
   try {
     if (m.type === 'user') {
+      spellStops = 0;
       if (closed) return event('rejected', { id: m.id ?? null, reason: 'the run has finished' });
       queue.push(userMessage(String(m.text ?? '')));
       event('accepted', { id: m.id ?? null, queued: inTurn });

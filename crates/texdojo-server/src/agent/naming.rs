@@ -63,7 +63,7 @@ pub async fn suggest_title(
 }
 
 /// One short call to the small model; its text, or `None`.
-async fn haiku(
+pub(crate) async fn haiku(
     state: &SharedState,
     caller_id: &str,
     ask: &str,

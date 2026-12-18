@@ -549,11 +549,7 @@ pub type KeptDeletes = std::result::Result<(Oid, Vec<String>), Vec<String>>;
 /// [`merge_trees`] where a file deleted on `ours` (the main line) stays deleted even if
 /// `theirs` (a chat's branch) edited it: the owner's delete wins. Returns the tree and the
 /// files whose edits were dropped, or the paths that still clash.
-pub fn merge_trees_keep_deletes(
-    repo: &Repository,
-    ours: Oid,
-    theirs: Oid,
-) -> Result<KeptDeletes> {
+pub fn merge_trees_keep_deletes(repo: &Repository, ours: Oid, theirs: Oid) -> Result<KeptDeletes> {
     let base = repo.merge_base(ours, theirs)?;
     let base_tree = repo.find_tree(tree_of(repo, base)?)?;
     let ours_tree = repo.find_tree(tree_of(repo, ours)?)?;

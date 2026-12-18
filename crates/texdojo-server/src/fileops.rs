@@ -215,6 +215,36 @@ fn plan(repo: &Repository, files: BTreeMap<String, (Oid, i32)>, ops: &[FileOp]) 
                     }
                 }
             }
+            FileOp::Restore { path, rev } => {
+                let (path, _) = check_path(path)?;
+                let at = gitrepo::resolve(repo, rev).map_err(|e| refuse(format!("{e:#}")))?;
+                let then = entries(repo, at)?;
+                let back: Vec<(String, (Oid, i32))> = match then.get(&path) {
+                    Some(e) => vec![(path.clone(), *e)],
+                    None => under(&then, &path)
+                        .into_iter()
+                        .map(|f| {
+                            let e = then[&f];
+                            (f, e)
+                        })
+                        .collect(),
+                };
+                if back.is_empty() {
+                    return Err(refuse(format!("{path} wasn't there in {rev}")));
+                }
+                for (f, _) in &back {
+                    if guarded(f) {
+                        return Err(refuse(format!("{f} can't be restored here")));
+                    }
+                    if p.files.contains_key(f) || is_folder(&p.files, f) {
+                        return Err(refuse(format!("{f} already exists")));
+                    }
+                }
+                for (f, e) in back {
+                    p.files.insert(f.clone(), e);
+                    p.created.push(f);
+                }
+            }
             FileOp::Create { path, text } => {
                 let (path, folder) = check_path(path)?;
                 if folder {
@@ -938,6 +968,26 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!((r.main.as_str(), r.deleted.len()), ("sec/intro.tex", 1));
+
+        // an undone delete brings the file back from the commit before it
+        let gone = r.commit.clone();
+        let r = ops(
+            &state,
+            &owner,
+            &id,
+            vec![FileOp::Restore {
+                path: "report.tex".into(),
+                rev: format!("{gone}~1"),
+            }],
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(r.created, vec!["report.tex".to_string()]);
+        assert!(read(&state, &id, "report.tex")
+            .await
+            .unwrap()
+            .contains("\\input{sec/intro}"));
 
         // new files refuse to overwrite
         let new = || {

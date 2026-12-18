@@ -16,7 +16,7 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | PATCH | `/documents/{id}` | **owner.** `{"title"?, "slug"?, "tags"?, "engine"?, "main"?, "archived"?}`. A new slug frees the old one; agent scopes that named the old slug are moved to the document's id. SSH logins and the git mirror's `{slug}` use the new one |
 | DELETE | `/documents/{id}?confirm=<slug>` | **owner.** Delete for good. Only archived documents |
 | GET | `/documents/{id}/files?rev=&since=` | `{"commit", "files": {"path": "<git blob id>"}}`; with `since` (a commit) also `"renamed": [[from, to]]` and `"deleted"` since then, renames found by similarity like `git diff -M` |
-| POST | `/documents/{id}/files/ops` | **owner.** Rename, delete and create files as one commit on main: `{"ops": [{"op": "move", "from", "to"}, {"op": "delete", "path"}, {"op": "create", "path", "text"?}], "update_refs"?: true, "main"?, "message"?}`. See [File operations](#file-operations) |
+| POST | `/documents/{id}/files/ops` | **owner.** Rename, delete and create files as one commit on main: `{"ops": [{"op": "move", "from", "to"}, {"op": "delete", "path"}, {"op": "create", "path", "text"?}, {"op": "restore", "path", "rev"}], "update_refs"?: true, "main"?, "message"?}`. See [File operations](#file-operations) |
 | PUT | `/documents/{id}/files` | **owner.** Sync: a gzipped tarball whose first entry is `.texdojo/sync.json` = `{"base", "delete": [...], "message"?, "autosave"?, "merge"?}`, then the changed files. Makes one commit → `{"written", "deleted", "commit", "committed", "merged", "rolled"}`. `409` if `base` isn't the current head (pull first), unless `merge` is set: then the upload is three-way merged with the head and only a same-line clash answers `409` (see [Autosave](#autosave)) |
 | GET | `/documents/{id}/archive?rev=` | The files of a version as `.tar.gz` |
 | GET | `/documents/{id}/versions?limit=&author=&rev=` | History: `[{"commit", "parents", "author", "agent", "session", "message", "time", "tags", "build", "has_pdf", "boards_only"}]`. `boards_only`: every file the commit changed is a snippet board (`.snippets/`) |
@@ -30,6 +30,7 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 
 `POST /documents/{id}/files/ops` applies its ops in order to the files at main's head (not to a client's copy, so a rename never carries stale text) and makes one commit, sealing any open autosave first. The answer is `{"commit", "committed", "renamed": [[from, to]], "deleted", "created", "main", "refs": [{"file", "count"}]}`.
 
+- `restore` brings back a file or folder as it was at `rev` (for example `<commit>~1` to undo a delete); like `create`, it refuses a path that is taken.
 - A path ending in `/` is a folder: `move` and `delete` act on every file under it. Moving onto an existing folder (or a `to` ending in `/`) puts the file or folder inside it.
 - `409`, and nothing changes, when a source is missing, a target is taken, or a path is invalid or guarded: `texdojo.toml`, `texdojo.lock`, `.texdojo/` and `.snippets/` (boards have their own API).
 - Renaming the main file moves the document's `main`. Deleting it is refused unless `main` names another `.tex` file that exists afterwards.

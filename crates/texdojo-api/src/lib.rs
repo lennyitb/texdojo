@@ -391,6 +391,12 @@ pub enum FileOp {
         #[serde(default)]
         text: String,
     },
+    /// Brings back a file or folder as it was at `rev` (an undone delete); refused if
+    /// the path is taken now.
+    Restore {
+        path: String,
+        rev: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

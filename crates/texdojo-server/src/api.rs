@@ -80,6 +80,7 @@ pub fn router(state: SharedState) -> Router {
             get(get_doc).patch(update_doc).delete(delete_doc),
         )
         .route("/documents/{id}/files", get(list_files).put(put_files))
+        .route("/documents/{id}/files/ops", post(file_ops))
         .route("/documents/{id}/archive", get(archive))
         .route("/documents/{id}/versions", get(versions))
         .route("/documents/{id}/diff", get(diff))
@@ -415,11 +416,18 @@ struct RevQuery {
     rev: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct FilesQuery {
+    rev: Option<String>,
+    /// Also report files renamed and deleted since this commit.
+    since: Option<String>,
+}
+
 async fn list_files(
     State(state): State<SharedState>,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
-    Query(q): Query<RevQuery>,
+    Query(q): Query<FilesQuery>,
 ) -> ApiResult<Json<FileList>> {
     let d = docs::load(&state, &c, &id).await?;
     let list = with_repo(&state, &d.id, move |repo| {
@@ -427,9 +435,17 @@ async fn list_files(
             Some(r) => Some(gitrepo::resolve(repo, &r)?),
             None => gitrepo::head(repo)?,
         };
+        let (renamed, deleted) = match (&q.since, commit) {
+            (Some(s), Some(to)) => {
+                crate::fileops::changes_since(repo, gitrepo::resolve(repo, s)?, to)?
+            }
+            _ => Default::default(),
+        };
         Ok(FileList {
             commit: commit.map(|c| c.to_string()),
             files: gitrepo::list_files(repo, commit)?,
+            renamed,
+            deleted,
         })
     })
     .await
@@ -445,6 +461,17 @@ async fn put_files(
 ) -> ApiResult<Json<texdojo_api::SyncResult>> {
     let d = docs::load(&state, &c, &id).await?;
     Ok(Json(docs::sync(&state, &c, &d, body).await?))
+}
+
+/// Renames, deletes and creates files as one commit on main (src/fileops.rs).
+async fn file_ops(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    Json(req): Json<texdojo_api::FileOpsRequest>,
+) -> ApiResult<Json<texdojo_api::FileOpsResult>> {
+    let d = docs::load(&state, &c, &id).await?;
+    Ok(Json(crate::fileops::apply(&state, &c, &d, req).await?))
 }
 
 async fn archive(

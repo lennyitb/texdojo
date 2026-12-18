@@ -1012,8 +1012,9 @@ pub async fn merge_turn(
             if !idle {
                 return Ok((TurnMerge::Deferred, None));
             }
-            match gitrepo::merge_trees(repo, head, tip)? {
-                Ok(tree) => {
+            match gitrepo::merge_trees_keep_deletes(repo, head, tip)? {
+                Ok((tree, dropped)) => {
+                    let msg = dropped_note(&msg, &dropped);
                     let c =
                         gitrepo::commit(repo, MAIN, Some(head), &[head, tip], tree, &author, &msg)?;
                     gitrepo::set_ref(repo, &bref, Some(tip), c, "follow main")?;
@@ -1042,6 +1043,18 @@ pub async fn merge_turn(
         docs::after_commit(state, &s.document_id, *main, &who).await?;
     }
     Ok(r.0)
+}
+
+/// A merge message that names the files whose edits were dropped because the owner
+/// deleted them on main.
+fn dropped_note(msg: &str, dropped: &[String]) -> String {
+    if dropped.is_empty() {
+        return msg.to_string();
+    }
+    format!(
+        "{msg}\n\nDropped edits to {}: deleted on main",
+        dropped.join(", ")
+    )
 }
 
 /// A clash between a chat's branch and main, written out for Claude to resolve.

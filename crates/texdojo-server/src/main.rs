@@ -12,6 +12,7 @@ mod config;
 mod db;
 mod docs;
 mod events;
+mod fileops;
 mod gitrepo;
 mod image;
 mod layers;

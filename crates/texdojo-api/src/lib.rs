@@ -363,6 +363,75 @@ pub struct FileList {
     /// The commit listed; `None` for a document with no commits.
     pub commit: Option<String>,
     pub files: BTreeMap<String, String>,
+    /// With `?since=<commit>`: files renamed since then, `[from, to]`, found by
+    /// similarity like `git diff -M`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed: Vec<[String; 2]>,
+    /// With `?since=<commit>`: files deleted since then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<String>,
+}
+
+/// One step of `POST /documents/{id}/files/ops`. A path ending in `/` is a folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum FileOp {
+    /// Rename or move a file or folder. Onto an existing folder (or a path ending in
+    /// `/`), it goes inside, as in Finder.
+    Move {
+        from: String,
+        to: String,
+    },
+    Delete {
+        path: String,
+    },
+    /// A new text file; refused if the path is taken.
+    Create {
+        path: String,
+        #[serde(default)]
+        text: String,
+    },
+    /// Brings back a file or folder as it was at `rev` (an undone delete); refused if
+    /// the path is taken now.
+    Restore {
+        path: String,
+        rev: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileOpsRequest {
+    pub ops: Vec<FileOp>,
+    /// Rewrite `\input`, `\includegraphics`, `\addbibresource` and the like that name
+    /// a renamed file by its exact path.
+    #[serde(default = "yes")]
+    pub update_refs: bool,
+    /// The document's main file afterwards; needed when the ops delete it.
+    #[serde(default)]
+    pub main: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RefUpdate {
+    pub file: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileOpsResult {
+    /// Head afterwards.
+    pub commit: String,
+    pub committed: bool,
+    /// Files moved, `[from, to]`, a folder's files one by one.
+    pub renamed: Vec<[String; 2]>,
+    pub deleted: Vec<String>,
+    pub created: Vec<String>,
+    /// The document's main file afterwards.
+    pub main: String,
+    /// References rewritten, per file.
+    pub refs: Vec<RefUpdate>,
 }
 
 /// First entry (`.texdojo/sync.json`) of a sync upload.

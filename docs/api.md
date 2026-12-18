@@ -15,7 +15,8 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | GET | `/documents/{id}` | One document: head commit, tags, last edit and editor, last build and last good build, shell-escape state, SSH line |
 | PATCH | `/documents/{id}` | **owner.** `{"title"?, "slug"?, "tags"?, "engine"?, "main"?, "archived"?}`. A new slug frees the old one; agent scopes that named the old slug are moved to the document's id. SSH logins and the git mirror's `{slug}` use the new one |
 | DELETE | `/documents/{id}?confirm=<slug>` | **owner.** Delete for good. Only archived documents |
-| GET | `/documents/{id}/files?rev=` | `{"commit", "files": {"path": "<git blob id>"}}` |
+| GET | `/documents/{id}/files?rev=&since=` | `{"commit", "files": {"path": "<git blob id>"}}`; with `since` (a commit) also `"renamed": [[from, to]]` and `"deleted"` since then, renames found by similarity like `git diff -M` |
+| POST | `/documents/{id}/files/ops` | **owner.** Rename, delete and create files as one commit on main: `{"ops": [{"op": "move", "from", "to"}, {"op": "delete", "path"}, {"op": "create", "path", "text"?}, {"op": "restore", "path", "rev"}], "update_refs"?: true, "main"?, "message"?}`. See [File operations](#file-operations) |
 | PUT | `/documents/{id}/files` | **owner.** Sync: a gzipped tarball whose first entry is `.texdojo/sync.json` = `{"base", "delete": [...], "message"?, "autosave"?, "merge"?}`, then the changed files. Makes one commit → `{"written", "deleted", "commit", "committed", "merged", "rolled"}`. `409` if `base` isn't the current head (pull first), unless `merge` is set: then the upload is three-way merged with the head and only a same-line clash answers `409` (see [Autosave](#autosave)) |
 | GET | `/documents/{id}/archive?rev=` | The files of a version as `.tar.gz` |
 | GET | `/documents/{id}/versions?limit=&author=&rev=` | History: `[{"commit", "parents", "author", "agent", "session", "message", "time", "tags", "build", "has_pdf", "boards_only"}]`. `boards_only`: every file the commit changed is a snippet board (`.snippets/`) |
@@ -24,6 +25,32 @@ Agents only see the documents in their scope (others answer `404`). Routes marke
 | POST | `/documents/{id}/unwrap` | `{"path", "text", "from"?, "to"?}` → `{"text", "joined"}`: joins hard-wrapped prose lines in `text` (a `.tex` file's contents, saved or not) between lines `from` and `to` (1-based, inclusive; the whole text when left out), the owner's lines too, with the rules of the automatic unwrap, so the PDF doesn't change. Saves nothing. The editor's `:Unwrap` |
 | POST | `/documents/{id}/restore` | **owner.** `{"rev"}`: new commit with that version's files |
 | GET | `/documents/{id}/events` | The document's change feed, streamed until the client hangs up (see below) |
+
+### File operations
+
+`POST /documents/{id}/files/ops` applies its ops in order to the files at main's head (not to a client's copy, so a rename never carries stale text) and makes one commit, sealing any open autosave first. The answer is `{"commit", "committed", "renamed": [[from, to]], "deleted", "created", "main", "refs": [{"file", "count"}]}`.
+
+- `restore` brings back a file or folder as it was at `rev` (for example `<commit>~1` to undo a delete); like `create`, it refuses a path that is taken.
+- A path ending in `/` is a folder: `move` and `delete` act on every file under it. Moving onto an existing folder (or a `to` ending in `/`) puts the file or folder inside it.
+- `409`, and nothing changes, when a source is missing, a target is taken, or a path is invalid or guarded: `texdojo.toml`, `texdojo.lock`, `.texdojo/` and `.snippets/` (boards have their own API).
+- Renaming the main file moves the document's `main`. Deleting it is refused unless `main` names another `.tex` file that exists afterwards.
+- Comment threads on a renamed file move with it; threads on a deleted file are kept with `"orphaned": true`.
+- With `update_refs` (the default), `.tex`/`.sty`/`.cls` files that name a renamed file by its exact path in `\input`, `\include`, `\subfile`, `\includegraphics`, `\includepdf`, `\includesvg`, `\addbibresource`, `\bibliography`, `\lstinputlisting`, `\inputminted` or `\verbatiminput` (with or without the extension TeX would add) are rewritten in the same commit.
+- MCP connections working on the document are told what moved at their next tool call.
+- When the owner deletes a file that a chat turn edited, the owner's delete wins at the turn's merge; the merge commit names the dropped files. Renames on either side merge like `git merge` (rename detection), so edits to the old path land in the new one; this holds for stale autosaves too.
+
+### Spelling
+
+American English, checked by Aspell on the server (the `aspell` and `aspell-en` packages; without them every word passes and `available` is false). British spellings count as errors. A document's own words are in its `texdojo.toml` under `[spell] words = [...]`; each person's own words are in `<data dir>/spell/<identity>.txt`.
+
+| Method | Path | Body → answer |
+|---|---|---|
+| POST | `/documents/{id}/spell/check` | `{"words": [...]}` (at most 5000) → `{"available", "unknown": [{"word", "british"?}]}`. `british` is the American spelling of a British one. The document's and the caller's own words pass |
+| POST | `/documents/{id}/spell/suggest` | `{"word"}` → `{"suggestions": [...], "british"?}`, best first (Aspell's bad-spellers mode) |
+| POST | `/documents/{id}/spell/ask` | `{"word", "sentence"}` → `{"word"}`: Claude Haiku's guess at the word meant, from the sentence, or `null` (no credential, no guess) |
+| POST | `/documents/{id}/spell/words` | `{"word", "scope": "document" \| "personal", "remove"?}` → `{"scope", "words", "commit"?}`. A document word is a commit on main changing `texdojo.toml` |
+
+Agents can't commit new misspellings to a `.tex` file's prose (lines they added; words already in the file pass). MCP `write_file` and `edit_file` refuse such an edit; an MCP `shell` call's changes stay uncommitted until they are fixed; a chat turn's agent is told after each edit and can't end its turn while some remain (it gives up after three tries). agentd asks the model gateway's `POST /texdojo/spell` with its run token.
 
 ### Autosave
 

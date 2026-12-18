@@ -141,11 +141,12 @@ pub fn router(state: SharedState) -> Router {
     Router::new()
         .route("/v1/messages", post(forward))
         .route("/v1/messages/count_tokens", post(forward))
+        .route("/texdojo/spell", post(spell))
         .fallback(|| async {
             api_error(
                 StatusCode::NOT_FOUND,
                 "not_found_error",
-                "the TeX dojo gateway only serves /v1/messages",
+                "the TeX dojo gateway only serves /v1/messages and /texdojo/spell",
             )
         })
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
@@ -163,6 +164,41 @@ pub async fn serve(state: SharedState) -> Result<()> {
     info!("agent model gateway listening on {listen}");
     axum::serve(listener, router(state)).await?;
     Ok(())
+}
+
+/// agentd's spelling hook: the new misspellings in the run's working copy since its
+/// last commit, and what to tell Claude about them (src/spell/guard.rs).
+async fn spell(State(state): State<SharedState>, headers: HeaderMap) -> Response {
+    let Some(grant) = presented_token(&headers).and_then(|t| state.agent_grants.lookup(t)) else {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "unknown or expired TeX dojo run token",
+        );
+    };
+    let Some(run) = state.agent_runs.get(&grant.run_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "the run has ended",
+        );
+    };
+    match crate::sessions::work_typos(&state, &run.session_id).await {
+        Ok(typos) => {
+            let message = (!typos.is_empty()).then(|| {
+                format!(
+                    "These words you added to the document's prose are misspelled or British:\n{}\n{}",
+                    crate::spell::guard::describe(&typos),
+                    crate::spell::guard::HOW_TO_FIX
+                )
+            });
+            axum::Json(serde_json::json!({ "typos": typos, "message": message })).into_response()
+        }
+        Err(e) => {
+            warn!(run = %grant.run_id, "spelling check: {e:#}");
+            axum::Json(serde_json::json!({ "typos": [], "message": null })).into_response()
+        }
+    }
 }
 
 async fn forward(

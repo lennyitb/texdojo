@@ -543,6 +543,44 @@ pub fn merge_trees(
     )
 }
 
+/// The merged tree and the files whose edits were dropped, or the paths that clash.
+pub type KeptDeletes = std::result::Result<(Oid, Vec<String>), Vec<String>>;
+
+/// [`merge_trees`] where a file deleted on `ours` (the main line) stays deleted even if
+/// `theirs` (a chat's branch) edited it: the owner's delete wins. Returns the tree and the
+/// files whose edits were dropped, or the paths that still clash.
+pub fn merge_trees_keep_deletes(repo: &Repository, ours: Oid, theirs: Oid) -> Result<KeptDeletes> {
+    let base = repo.merge_base(ours, theirs)?;
+    let base_tree = repo.find_tree(tree_of(repo, base)?)?;
+    let ours_tree = repo.find_tree(tree_of(repo, ours)?)?;
+    let theirs_tree = repo.find_tree(tree_of(repo, theirs)?)?;
+    let mut index = repo.merge_trees(&base_tree, &ours_tree, &theirs_tree, None)?;
+    if !index.has_conflicts() {
+        return Ok(Ok((index.write_tree_to(repo)?, vec![])));
+    }
+    let mut dropped = Vec::new();
+    let mut clash = Vec::new();
+    for c in index.conflicts()? {
+        let c = c?;
+        let path = |e: &git2::IndexEntry| String::from_utf8_lossy(&e.path).into_owned();
+        match (&c.ancestor, &c.our, &c.their) {
+            (Some(a), None, Some(_)) => dropped.push(path(a)),
+            (_, o, t) => {
+                if let Some(e) = o.as_ref().or(t.as_ref()).or(c.ancestor.as_ref()) {
+                    clash.push(path(e));
+                }
+            }
+        }
+    }
+    if !clash.is_empty() {
+        return Ok(Err(clash));
+    }
+    for p in &dropped {
+        index.conflict_remove(Path::new(p))?;
+    }
+    Ok(Ok((index.write_tree_to(repo)?, dropped)))
+}
+
 /// Three-way merges trees: the merged tree, or the paths changed on both sides in
 /// the same places.
 pub fn merge_tree_ids(

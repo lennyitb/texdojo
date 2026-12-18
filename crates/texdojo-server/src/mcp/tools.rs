@@ -21,6 +21,7 @@ use crate::db::{self, DocRow, SessionRow};
 use crate::docs::{self, with_repo};
 use crate::gitrepo;
 use crate::sessions::{self, Live, TurnMerge};
+use crate::spell;
 use crate::SharedState;
 
 /// What a tool returns: MCP content blocks.
@@ -169,7 +170,18 @@ pub fn definitions() -> Vec<Value> {
                 "board": {"type": "string", "description": "A snippet board's name, to look at its build instead of the document's."},
                 "snippet": {"type": "string", "description": "With board: the snippet's title or number from 1 (default 1), or current."},
                 "page": {"type": "integer", "description": "Page number, from 1 (default 1)."},
+                "at": {"type": "string", "description": "Instead of page: show the page this is on. A file and line (\"main.tex:412\"), a \\label name (\"fig:gain\"), \"figure 3\" / \"table 2\", or words of a caption or of the text."},
                 "dpi": {"type": "integer", "description": "Resolution, 50-200 (default 110)."}
+            }, "required": ["document"]},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "locate",
+            "title": "Find the page",
+            "description": "Says which page of the PDF something landed on, without rendering it: a line or range of a .tex file (\"main.tex:412\", \"sec/intro.tex:40-80\"; line numbers of your working copy, mapped back to the build if you edited since), a \\label, \"figure 3\" / \"table 2\", or words of a caption or the text. With no target, lists every figure and table with its number, label, source lines and page. Answers from the build view_pdf shows you (your latest compile, else main's), waiting for one that is running. Use it instead of paging through view_pdf to find your work; compile's result already lists the pages your changes landed on.",
+            "inputSchema": {"type": "object", "properties": {
+                "document": doc_prop(),
+                "at": {"type": "string", "description": "What to find. Leave out to list the figures and tables."}
             }, "required": ["document"]},
             "annotations": ro,
         }),
@@ -322,6 +334,7 @@ pub async fn call(state: &SharedState, caller: &Caller, name: &str, args: &Value
         "shell" => shell(state, caller, args).await,
         "compile" => compile(state, caller, args).await,
         "view_pdf" => view_pdf(state, caller, args).await,
+        "locate" => locate(state, caller, args).await,
         "new_board" => new_board(state, caller, args).await,
         "promote_snippet" => promote_snippet(state, caller, args).await,
         "history" => history(state, caller, args).await,
@@ -418,8 +431,12 @@ async fn work(state: &SharedState, caller: &Caller, key: &str) -> ApiResult<Work
         ));
     }
     let s = sessions::open_mcp(state, caller, &doc).await?;
-    if let Err(e) = sessions::follow_main(state, &s.id).await {
-        tracing::warn!(session = %s.id, "catching up with main: {e:#}");
+    // a save held back for misspellings left changes in /work: keep them where they are
+    let held = state.spell.held.lock().unwrap().contains(&s.id);
+    if !held {
+        if let Err(e) = sessions::follow_main(state, &s.id).await {
+            tracing::warn!(session = %s.id, "catching up with main: {e:#}");
+        }
     }
     let (s, live) = sessions::load_active(state, caller, &s.id).await?;
     let container = s
@@ -439,7 +456,7 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
     let s = db::get_session(&state.db, &w.s.id)
         .await?
         .context("the session is gone")?;
-    let saved = {
+    let report = {
         let _g = w.live.lock.lock().await;
         sessions::save_report(
             state,
@@ -447,19 +464,28 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
             Some(message),
             vec![("Via".into(), "MCP".into())],
             None,
+            true,
         )
         .await?
     };
-    let note = if saved.2.is_empty() {
+    let note = if report.unwrapped.is_empty() {
         String::new()
     } else {
         format!(
             " TeX dojo joined the hard-wrapped prose lines you added in {} (one line per paragraph; \
              the PDF is unchanged): read the file again before editing those lines.",
-            saved.2.join(", ")
+            report.unwrapped.join(", ")
         )
     };
-    let saved = (saved.0, saved.1);
+    if !report.typos.is_empty() {
+        return Ok(format!(
+            "NOT COMMITTED: your changes add misspellings to the document's prose. They stay in \
+             /work and are committed with your next change once these are gone:\n{}\n{}{note}",
+            spell::guard::describe(&report.typos),
+            spell::guard::HOW_TO_FIX
+        ));
+    }
+    let saved = (report.tip, report.committed);
     let merged = sessions::merge_turn(state, &s.id, true, vec![]).await?;
     if matches!(merged, TurnMerge::Merged { .. }) {
         let by = crate::activity::By::session(state, &s).await;
@@ -849,12 +875,12 @@ async fn write_file(state: &SharedState, caller: &Caller, args: &Value) -> ApiRe
     if rel.is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
     }
-    let exec_bit = fetch(state, &w, &rel)
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, x)| x)
-        .unwrap_or(false);
+    let current = fetch(state, &w, &rel).await.ok().flatten();
+    let exec_bit = current.as_ref().map(|(_, x)| *x).unwrap_or(false);
+    let old = current.and_then(|(d, _)| String::from_utf8(d).ok());
+    if let Some(refusal) = spelling_refusal(state, &w, &rel, old.as_deref(), content).await {
+        return Ok(refusal);
+    }
     put(state, &w, &rel, content.as_bytes(), exec_bit).await?;
     let msg = arg(args, "message")
         .map(str::to_string)
@@ -906,6 +932,9 @@ async fn edit_file(state: &SharedState, caller: &Caller, args: &Value) -> ApiRes
     } else {
         text.replacen(old, new, 1)
     };
+    if let Some(refusal) = spelling_refusal(state, &w, &rel, Some(&text), &updated).await {
+        return Ok(refusal);
+    }
     put(state, &w, &rel, updated.as_bytes(), exec_bit).await?;
     let msg = arg(args, "message")
         .map(str::to_string)
@@ -915,6 +944,44 @@ async fn edit_file(state: &SharedState, caller: &Caller, args: &Value) -> ApiRes
         "Replaced {} occurrence{} in {rel}. {note}",
         if all { n } else { 1 },
         if all && n != 1 { "s" } else { "" }
+    )))
+}
+
+/// The refusal for a write that adds misspellings to the document's prose, if it does.
+async fn spelling_refusal(
+    state: &SharedState,
+    w: &Work,
+    rel: &str,
+    old: Option<&str>,
+    new: &str,
+) -> Option<ToolResult> {
+    if !spell::guard::handles_path(rel) {
+        return None;
+    }
+    let toml = fetch(state, w, crate::manifest::FILE)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(d, _)| String::from_utf8(d).ok());
+    let (st, rel, old, new) = (
+        state.clone(),
+        rel.to_string(),
+        old.map(str::to_string),
+        new.to_string(),
+    );
+    let typos = tokio::task::spawn_blocking(move || {
+        let allowed = spell::guard::allowed_words(&st.cfg.data_dir, toml.as_deref());
+        spell::guard::new_typos(&st.spell, &rel, old.as_deref(), &new, &allowed)
+    })
+    .await
+    .ok()?;
+    if typos.is_empty() {
+        return None;
+    }
+    Some(ToolResult::error(format!(
+        "Not written: this adds misspellings to the document's prose.\n{}\n{} Then make the change again.",
+        spell::guard::describe(&typos),
+        spell::guard::HOW_TO_FIX
     )))
 }
 
@@ -1058,6 +1125,18 @@ async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResu
             "there is no built PDF of your work yet; run compile first",
         ));
     };
+    let mut found = String::new();
+    let mut page = page;
+    if let Some(at) = arg(args, "at").filter(|a| !a.trim().is_empty()) {
+        let a = lookup_in(state, &w, &b, Some(at)).await?;
+        match a.page {
+            Some(p) => {
+                page = p as i64;
+                found = format!("{}\n", a.text);
+            }
+            None => return Ok(ToolResult::error(a.text)),
+        }
+    }
     let pdf = tokio::fs::read(
         state
             .cfg
@@ -1103,7 +1182,7 @@ async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResu
         "mimeType": "image/png",
     })];
     content.push(json!({"type": "text", "text": format!(
-        "{}Page {page}{} of the PDF built from {} ({}).",
+        "{found}{}Page {page}{} of the PDF built from {} ({}).",
         if waited { "(Waited for the build of your work.) " } else { "" },
         pages.map(|n| format!(" of {n}")).unwrap_or_default(),
         docs::short(&b.commit_sha),
@@ -1252,6 +1331,91 @@ pub(crate) fn pick_snippet<'a>(
 
 /// The commit an MCP call works on after `finish`: main, or the session's branch when
 /// it could not merge.
+async fn locate(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<ToolResult> {
+    let key = need(args, "document")?;
+    let w = work(state, caller, key).await?;
+    let at = arg(args, "at").filter(|a| !a.trim().is_empty());
+    let a = lookup(state, &w, at).await?;
+    Ok(
+        if a.page.is_none() && at.is_some() && a.text.starts_with("there is no built PDF") {
+            ToolResult::error(a.text)
+        } else {
+            ToolResult::text(a.text)
+        },
+    )
+}
+
+/// The caller's build (the one view_pdf shows), waiting for one of its work that runs.
+pub(crate) async fn caller_build(state: &SharedState, w: &Work) -> Result<Option<db::BuildRow>> {
+    let bref = sessions::branch_ref(&w.s.id);
+    let tips: Vec<Oid> = with_repo(state, &w.doc.id, move |repo| {
+        let mut v = Vec::new();
+        if let Some(t) = gitrepo::ref_tip(repo, &bref)? {
+            v.push(t);
+        }
+        if let Some(h) = gitrepo::head(repo)? {
+            v.push(h);
+        }
+        Ok(v)
+    })
+    .await?;
+    crate::activity::wait_for_builds(state, &w.doc.id, &tips).await;
+    Ok(crate::activity::pick_build(state, &w.doc.id, tips).await)
+}
+
+/// Looks `at` up (or lists the figures and tables) in the caller's build.
+pub(crate) async fn lookup(
+    state: &SharedState,
+    w: &Work,
+    at: Option<&str>,
+) -> Result<crate::locate::Answer> {
+    let Some(b) = caller_build(state, w).await? else {
+        return Ok(crate::locate::Answer {
+            text: "there is no built PDF of your work yet; compile first".into(),
+            page: None,
+        });
+    };
+    lookup_in(state, w, &b, at).await
+}
+
+/// Looks `at` up in `b`, a build of the caller's work, mapping line numbers from the
+/// caller's working copy.
+pub(crate) async fn lookup_in(
+    state: &SharedState,
+    w: &Work,
+    b: &db::BuildRow,
+    at: Option<&str>,
+) -> Result<crate::locate::Answer> {
+    let Some(built) = crate::locate::load(state, &w.doc, b).await? else {
+        return Ok(crate::locate::Answer {
+            text: format!(
+                "The build of {} kept no SyncTeX (it is older than page lookups); compile again.",
+                docs::short(&b.commit_sha)
+            ),
+            page: None,
+        });
+    };
+    let target = at.map(crate::locate::parse_target);
+    let files = match &target {
+        Some(t) => built.files_for(t),
+        None => built.files_for(&crate::locate::Target::Words(String::new())),
+    };
+    let mut current = std::collections::HashMap::new();
+    for f in files.into_iter().take(24) {
+        let Ok(rel) = work_path(&f) else { continue };
+        if let Ok(Some((data, _))) = fetch(state, w, &rel).await {
+            current.insert(f, String::from_utf8_lossy(&data).into_owned());
+        }
+    }
+    Ok(match target {
+        Some(t) => built.answer(&t, &current),
+        None => crate::locate::Answer {
+            text: built.float_list(&current),
+            page: None,
+        },
+    })
+}
+
 async fn working_commit(state: &SharedState, w: &Work) -> Result<(Oid, bool)> {
     let s = db::get_session(&state.db, &w.s.id)
         .await?
@@ -1859,7 +2023,8 @@ mod tests {
     #[test]
     fn tool_names() {
         assert!(exists("shell"));
+        assert!(exists("locate"));
         assert!(!exists("rm_rf"));
-        assert_eq!(definitions().len(), 19);
+        assert_eq!(definitions().len(), 20);
     }
 }

@@ -725,7 +725,7 @@ pub async fn migrate_legacy(state: &SharedState) -> Result<()> {
 }
 
 #[cfg(test)]
-mod autosave_tests {
+pub(crate) mod autosave_tests {
     use super::*;
     use texdojo_api::CreateDocument;
 
@@ -734,7 +734,7 @@ mod autosave_tests {
         DOC.with(|c| c.borrow().clone())
     }
 
-    fn upload(header: &SyncHeader, files: &[(&str, &str)]) -> bytes::Bytes {
+    pub(crate) fn upload(header: &SyncHeader, files: &[(&str, &str)]) -> bytes::Bytes {
         let mut b = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),

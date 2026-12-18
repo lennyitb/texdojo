@@ -26,7 +26,8 @@ Run `/mcp` in Claude Code to sign in. It's the same page, and its name defaults 
 | `write_file`, `edit_file` | Write a file, or replace one exact passage in it |
 | `shell` | `bash -c` in the document's container: TeX Live, latexmk, Python, the document's packages, **no network**. 120 s by default, 600 s at most |
 | `compile` | The server's real build (the PDF you see, live in the editor's preview), with the TeX errors. `wait: false` starts it and returns at once |
-| `view_pdf` | A page of the connection's latest compile (or main's latest build) as an image, waiting for a compile still running. The editor marks the page |
+| `view_pdf` | A page of the connection's latest compile (or main's latest build) as an image, waiting for a compile still running. The editor marks the page. `at` ("main.tex:412", a `\label`, "figure 3") opens the page that is on |
+| `locate` | Which page a line or range of a `.tex` file, a `\label`, a figure or table, or some words landed on, without rendering it; with no target, every figure and table with its number, label, source lines and page. Line numbers are the connection's working copy, mapped back to the build if it changed since. `compile`'s result also lists the pages the changed lines landed on and the figures and tables that moved |
 | `history`, `diff` | Commits on main with their authors and builds, and diffs between revisions |
 
 ## How edits land

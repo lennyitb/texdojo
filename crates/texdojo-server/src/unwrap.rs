@@ -285,7 +285,7 @@ fn join_marked(new: &str, marked: &[bool]) -> Option<(String, usize)> {
 }
 
 /// Which lines of `new` the change added: all of them for a new file.
-fn added_lines(old: Option<&str>, new: &str, n: usize) -> Option<Vec<bool>> {
+pub(crate) fn added_lines(old: Option<&str>, new: &str, n: usize) -> Option<Vec<bool>> {
     let Some(old) = old else {
         return Some(vec![true; n]);
     };
@@ -312,7 +312,7 @@ fn added_lines(old: Option<&str>, new: &str, n: usize) -> Option<Vec<bool>> {
 }
 
 /// For each line: true when it sits in running text and changes no environment.
-fn prose_lines(lines: &[&str]) -> Vec<bool> {
+pub(crate) fn prose_lines(lines: &[&str]) -> Vec<bool> {
     let prose_envs: HashSet<&str> = PROSE_ENVS.iter().copied().collect();
     let has_body = lines
         .iter()
@@ -477,7 +477,7 @@ fn brace_depth(t: &str) -> i32 {
 }
 
 /// The line up to its comment (an unescaped `%`).
-fn code_part(line: &str) -> &str {
+pub(crate) fn code_part(line: &str) -> &str {
     let mut escaped = false;
     for (i, c) in line.char_indices() {
         match c {

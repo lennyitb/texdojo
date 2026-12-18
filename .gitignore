@@ -9,3 +9,6 @@
 /data
 .texdojo/
 node_modules/
+
+# test fixtures
+!crates/texdojo-server/tests/fixtures/**/*.synctex.gz

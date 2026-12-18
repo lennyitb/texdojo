@@ -20,6 +20,8 @@
 //! specimens = ["two-column-paper", "math"]   # which specimens it builds (all when empty)
 //! requires = ["lennylab"]       # other class documents it loads
 //! fonts = ["Minion Pro"]        # fonts it needs (informational; never shipped in a repo)
+//! [spell]
+//! words = ["lennylab"]        # words the spell checker takes as written
 //! ```
 
 use std::collections::BTreeMap;
@@ -47,6 +49,18 @@ struct Raw {
     classes: BTreeMap<String, RawClassRef>,
     #[serde(default)]
     class: Option<ClassSection>,
+    /// `[spell] words`: read by the spell checker (src/spell), not the build.
+    #[serde(default)]
+    #[allow(dead_code)]
+    spell: Option<SpellSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpellSection {
+    #[serde(default)]
+    #[allow(dead_code)]
+    words: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

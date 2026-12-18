@@ -21,6 +21,7 @@ use crate::db::{self, DocRow, SessionRow};
 use crate::docs::{self, with_repo};
 use crate::gitrepo;
 use crate::sessions::{self, Live, TurnMerge};
+use crate::spell;
 use crate::SharedState;
 
 /// What a tool returns: MCP content blocks.
@@ -430,8 +431,12 @@ async fn work(state: &SharedState, caller: &Caller, key: &str) -> ApiResult<Work
         ));
     }
     let s = sessions::open_mcp(state, caller, &doc).await?;
-    if let Err(e) = sessions::follow_main(state, &s.id).await {
-        tracing::warn!(session = %s.id, "catching up with main: {e:#}");
+    // a save held back for misspellings left changes in /work: keep them where they are
+    let held = state.spell.held.lock().unwrap().contains(&s.id);
+    if !held {
+        if let Err(e) = sessions::follow_main(state, &s.id).await {
+            tracing::warn!(session = %s.id, "catching up with main: {e:#}");
+        }
     }
     let (s, live) = sessions::load_active(state, caller, &s.id).await?;
     let container = s
@@ -451,7 +456,7 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
     let s = db::get_session(&state.db, &w.s.id)
         .await?
         .context("the session is gone")?;
-    let saved = {
+    let report = {
         let _g = w.live.lock.lock().await;
         sessions::save_report(
             state,
@@ -459,19 +464,28 @@ async fn finish(state: &SharedState, w: &Work, message: &str) -> Result<String> 
             Some(message),
             vec![("Via".into(), "MCP".into())],
             None,
+            true,
         )
         .await?
     };
-    let note = if saved.2.is_empty() {
+    let note = if report.unwrapped.is_empty() {
         String::new()
     } else {
         format!(
             " TeX dojo joined the hard-wrapped prose lines you added in {} (one line per paragraph; \
              the PDF is unchanged): read the file again before editing those lines.",
-            saved.2.join(", ")
+            report.unwrapped.join(", ")
         )
     };
-    let saved = (saved.0, saved.1);
+    if !report.typos.is_empty() {
+        return Ok(format!(
+            "NOT COMMITTED: your changes add misspellings to the document's prose. They stay in \
+             /work and are committed with your next change once these are gone:\n{}\n{}{note}",
+            spell::guard::describe(&report.typos),
+            spell::guard::HOW_TO_FIX
+        ));
+    }
+    let saved = (report.tip, report.committed);
     let merged = sessions::merge_turn(state, &s.id, true, vec![]).await?;
     if matches!(merged, TurnMerge::Merged { .. }) {
         let by = crate::activity::By::session(state, &s).await;
@@ -861,12 +875,12 @@ async fn write_file(state: &SharedState, caller: &Caller, args: &Value) -> ApiRe
     if rel.is_empty() {
         return Err(AppError::new(StatusCode::BAD_REQUEST, "path is required"));
     }
-    let exec_bit = fetch(state, &w, &rel)
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, x)| x)
-        .unwrap_or(false);
+    let current = fetch(state, &w, &rel).await.ok().flatten();
+    let exec_bit = current.as_ref().map(|(_, x)| *x).unwrap_or(false);
+    let old = current.and_then(|(d, _)| String::from_utf8(d).ok());
+    if let Some(refusal) = spelling_refusal(state, &w, &rel, old.as_deref(), content).await {
+        return Ok(refusal);
+    }
     put(state, &w, &rel, content.as_bytes(), exec_bit).await?;
     let msg = arg(args, "message")
         .map(str::to_string)
@@ -918,6 +932,9 @@ async fn edit_file(state: &SharedState, caller: &Caller, args: &Value) -> ApiRes
     } else {
         text.replacen(old, new, 1)
     };
+    if let Some(refusal) = spelling_refusal(state, &w, &rel, Some(&text), &updated).await {
+        return Ok(refusal);
+    }
     put(state, &w, &rel, updated.as_bytes(), exec_bit).await?;
     let msg = arg(args, "message")
         .map(str::to_string)
@@ -927,6 +944,44 @@ async fn edit_file(state: &SharedState, caller: &Caller, args: &Value) -> ApiRes
         "Replaced {} occurrence{} in {rel}. {note}",
         if all { n } else { 1 },
         if all && n != 1 { "s" } else { "" }
+    )))
+}
+
+/// The refusal for a write that adds misspellings to the document's prose, if it does.
+async fn spelling_refusal(
+    state: &SharedState,
+    w: &Work,
+    rel: &str,
+    old: Option<&str>,
+    new: &str,
+) -> Option<ToolResult> {
+    if !spell::guard::handles_path(rel) {
+        return None;
+    }
+    let toml = fetch(state, w, crate::manifest::FILE)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|(d, _)| String::from_utf8(d).ok());
+    let (st, rel, old, new) = (
+        state.clone(),
+        rel.to_string(),
+        old.map(str::to_string),
+        new.to_string(),
+    );
+    let typos = tokio::task::spawn_blocking(move || {
+        let allowed = spell::guard::allowed_words(&st.cfg.data_dir, toml.as_deref());
+        spell::guard::new_typos(&st.spell, &rel, old.as_deref(), &new, &allowed)
+    })
+    .await
+    .ok()?;
+    if typos.is_empty() {
+        return None;
+    }
+    Some(ToolResult::error(format!(
+        "Not written: this adds misspellings to the document's prose.\n{}\n{} Then make the change again.",
+        spell::guard::describe(&typos),
+        spell::guard::HOW_TO_FIX
     )))
 }
 

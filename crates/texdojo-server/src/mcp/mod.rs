@@ -53,6 +53,10 @@ on screen. Keep meaningful breaks (blank lines between paragraphs, \\\\, one \\i
 \\begin/\\end and sectioning on their own lines, code, tables and math as laid out). When your change \
 is committed, prose lines you wrapped anyway are joined (only lines you added; the PDF is unchanged), \
 so read a file again before editing text you wrote earlier.\n\n\
+Write American English. An edit that adds misspellings or British spellings (colour, organise) to \
+a .tex file's prose is refused with the words to fix; a shell call that does is left uncommitted \
+until they are fixed. A word meant as written (a name, a part number, a term) goes in texdojo.toml \
+under [spell] words = [\"...\"].\n\n\
 To try variants of a figure, chart or equation without touching the document, use a snippet board: \
 .snippets/<name>.tex, a file of \\snippet{title} variants built with the document's own preamble, \
 class and files, each as a small cropped page; the document's build ignores boards. Workflow: \

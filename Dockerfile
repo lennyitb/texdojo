@@ -17,9 +17,10 @@ COPY agent/agentd.mjs ./
 RUN (cat package-lock.json agentd.mjs && ./node --version) | sha256sum | cut -c1-16 > VERSION
 
 FROM debian:bookworm-slim
-# git + ssh push the optional backup mirror; ca-certificates for https remotes.
+# git + ssh push the optional backup mirror; ca-certificates for https remotes;
+# aspell checks spelling for the editor and holds agents to it (src/spell).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git openssh-client ca-certificates \
+ && apt-get install -y --no-install-recommends git openssh-client ca-certificates aspell aspell-en \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/texdojo-server /usr/local/bin/texdojo-server
 COPY --from=build /src/target/release/texdojo /usr/local/bin/texdojo

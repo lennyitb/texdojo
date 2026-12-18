@@ -169,7 +169,18 @@ pub fn definitions() -> Vec<Value> {
                 "board": {"type": "string", "description": "A snippet board's name, to look at its build instead of the document's."},
                 "snippet": {"type": "string", "description": "With board: the snippet's title or number from 1 (default 1), or current."},
                 "page": {"type": "integer", "description": "Page number, from 1 (default 1)."},
+                "at": {"type": "string", "description": "Instead of page: show the page this is on. A file and line (\"main.tex:412\"), a \\label name (\"fig:gain\"), \"figure 3\" / \"table 2\", or words of a caption or of the text."},
                 "dpi": {"type": "integer", "description": "Resolution, 50-200 (default 110)."}
+            }, "required": ["document"]},
+            "annotations": ro,
+        }),
+        json!({
+            "name": "locate",
+            "title": "Find the page",
+            "description": "Says which page of the PDF something landed on, without rendering it: a line or range of a .tex file (\"main.tex:412\", \"sec/intro.tex:40-80\"; line numbers of your working copy, mapped back to the build if you edited since), a \\label, \"figure 3\" / \"table 2\", or words of a caption or the text. With no target, lists every figure and table with its number, label, source lines and page. Answers from the build view_pdf shows you (your latest compile, else main's), waiting for one that is running. Use it instead of paging through view_pdf to find your work; compile's result already lists the pages your changes landed on.",
+            "inputSchema": {"type": "object", "properties": {
+                "document": doc_prop(),
+                "at": {"type": "string", "description": "What to find. Leave out to list the figures and tables."}
             }, "required": ["document"]},
             "annotations": ro,
         }),
@@ -322,6 +333,7 @@ pub async fn call(state: &SharedState, caller: &Caller, name: &str, args: &Value
         "shell" => shell(state, caller, args).await,
         "compile" => compile(state, caller, args).await,
         "view_pdf" => view_pdf(state, caller, args).await,
+        "locate" => locate(state, caller, args).await,
         "new_board" => new_board(state, caller, args).await,
         "promote_snippet" => promote_snippet(state, caller, args).await,
         "history" => history(state, caller, args).await,
@@ -1058,6 +1070,18 @@ async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResu
             "there is no built PDF of your work yet; run compile first",
         ));
     };
+    let mut found = String::new();
+    let mut page = page;
+    if let Some(at) = arg(args, "at").filter(|a| !a.trim().is_empty()) {
+        let a = lookup_in(state, &w, &b, Some(at)).await?;
+        match a.page {
+            Some(p) => {
+                page = p as i64;
+                found = format!("{}\n", a.text);
+            }
+            None => return Ok(ToolResult::error(a.text)),
+        }
+    }
     let pdf = tokio::fs::read(
         state
             .cfg
@@ -1103,7 +1127,7 @@ async fn view_pdf(state: &SharedState, caller: &Caller, args: &Value) -> ApiResu
         "mimeType": "image/png",
     })];
     content.push(json!({"type": "text", "text": format!(
-        "{}Page {page}{} of the PDF built from {} ({}).",
+        "{found}{}Page {page}{} of the PDF built from {} ({}).",
         if waited { "(Waited for the build of your work.) " } else { "" },
         pages.map(|n| format!(" of {n}")).unwrap_or_default(),
         docs::short(&b.commit_sha),
@@ -1252,6 +1276,91 @@ pub(crate) fn pick_snippet<'a>(
 
 /// The commit an MCP call works on after `finish`: main, or the session's branch when
 /// it could not merge.
+async fn locate(state: &SharedState, caller: &Caller, args: &Value) -> ApiResult<ToolResult> {
+    let key = need(args, "document")?;
+    let w = work(state, caller, key).await?;
+    let at = arg(args, "at").filter(|a| !a.trim().is_empty());
+    let a = lookup(state, &w, at).await?;
+    Ok(
+        if a.page.is_none() && at.is_some() && a.text.starts_with("there is no built PDF") {
+            ToolResult::error(a.text)
+        } else {
+            ToolResult::text(a.text)
+        },
+    )
+}
+
+/// The caller's build (the one view_pdf shows), waiting for one of its work that runs.
+pub(crate) async fn caller_build(state: &SharedState, w: &Work) -> Result<Option<db::BuildRow>> {
+    let bref = sessions::branch_ref(&w.s.id);
+    let tips: Vec<Oid> = with_repo(state, &w.doc.id, move |repo| {
+        let mut v = Vec::new();
+        if let Some(t) = gitrepo::ref_tip(repo, &bref)? {
+            v.push(t);
+        }
+        if let Some(h) = gitrepo::head(repo)? {
+            v.push(h);
+        }
+        Ok(v)
+    })
+    .await?;
+    crate::activity::wait_for_builds(state, &w.doc.id, &tips).await;
+    Ok(crate::activity::pick_build(state, &w.doc.id, tips).await)
+}
+
+/// Looks `at` up (or lists the figures and tables) in the caller's build.
+pub(crate) async fn lookup(
+    state: &SharedState,
+    w: &Work,
+    at: Option<&str>,
+) -> Result<crate::locate::Answer> {
+    let Some(b) = caller_build(state, w).await? else {
+        return Ok(crate::locate::Answer {
+            text: "there is no built PDF of your work yet; compile first".into(),
+            page: None,
+        });
+    };
+    lookup_in(state, w, &b, at).await
+}
+
+/// Looks `at` up in `b`, a build of the caller's work, mapping line numbers from the
+/// caller's working copy.
+pub(crate) async fn lookup_in(
+    state: &SharedState,
+    w: &Work,
+    b: &db::BuildRow,
+    at: Option<&str>,
+) -> Result<crate::locate::Answer> {
+    let Some(built) = crate::locate::load(state, &w.doc, b).await? else {
+        return Ok(crate::locate::Answer {
+            text: format!(
+                "The build of {} kept no SyncTeX (it is older than page lookups); compile again.",
+                docs::short(&b.commit_sha)
+            ),
+            page: None,
+        });
+    };
+    let target = at.map(crate::locate::parse_target);
+    let files = match &target {
+        Some(t) => built.files_for(t),
+        None => built.files_for(&crate::locate::Target::Words(String::new())),
+    };
+    let mut current = std::collections::HashMap::new();
+    for f in files.into_iter().take(24) {
+        let Ok(rel) = work_path(&f) else { continue };
+        if let Ok(Some((data, _))) = fetch(state, w, &rel).await {
+            current.insert(f, String::from_utf8_lossy(&data).into_owned());
+        }
+    }
+    Ok(match target {
+        Some(t) => built.answer(&t, &current),
+        None => crate::locate::Answer {
+            text: built.float_list(&current),
+            page: None,
+        },
+    })
+}
+
 async fn working_commit(state: &SharedState, w: &Work) -> Result<(Oid, bool)> {
     let s = db::get_session(&state.db, &w.s.id)
         .await?
@@ -1859,7 +1968,8 @@ mod tests {
     #[test]
     fn tool_names() {
         assert!(exists("shell"));
+        assert!(exists("locate"));
         assert!(!exists("rm_rf"));
-        assert_eq!(definitions().len(), 19);
+        assert_eq!(definitions().len(), 20);
     }
 }

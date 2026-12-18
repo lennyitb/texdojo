@@ -1406,6 +1406,14 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
             out.push_str(&text);
             code = c;
         }
+        "where" => {
+            let s = db::get_session(&state.db, &sid)
+                .await?
+                .context("no such session")?;
+            let (text, c) = where_command(&state, &s, &live, &args[1..]).await;
+            out.push_str(&text);
+            code = c;
+        }
         "board" if args.get(1).map(String::as_str) == Some("view") => {
             let s = db::get_session(&state.db, &sid)
                 .await?
@@ -1473,6 +1481,8 @@ async fn control(state: SharedState, sid: String, conn: tokio::net::UnixStream) 
                 "texdojo commands in a session:\n  \
                  texdojo build [--no-wait]   save, then compile on the server exactly as the PDF the person sees\n  \
                  texdojo view [page...]      render pages of your last build to /run/texdojo/view/ (open them with Read)\n  \
+                 texdojo view main.tex:412   render the page a line (or \\label, \"figure 3\") landed on\n  \
+                 texdojo where [target]      say which page a line, range, \\label, figure or table is on; alone, list figures and tables\n  \
                  texdojo save [-m message]   commit the working copy to the session branch\n  \
                  texdojo status              show the session and whether the main line moved\n  \
                  texdojo deps apply          rebuild packages from texdojo.toml and restart\n  \
@@ -1591,6 +1601,11 @@ pub async fn build_check(
         ),
         (None, None) => (false, format!("build of {short}: ended without a result\n")),
     };
+    if ok {
+        if let Some(moved) = crate::locate::after_build(state, &doc, commit).await {
+            text.push_str(&moved);
+        }
+    }
     let errors = log_errors(&log);
     if !errors.is_empty() {
         text.push_str("errors from the log:\n");
@@ -1952,6 +1967,64 @@ fn parse_pages(args: &[String]) -> std::result::Result<(Vec<u32>, i64), String> 
     Ok((pages, dpi.clamp(50, 200)))
 }
 
+/// `texdojo view` arguments: page numbers and ranges (with --dpi) apart from a lookup
+/// target ("main.tex:412", a label, "figure 3").
+fn split_view_args(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut pages = Vec::new();
+    let mut target: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--dpi" {
+            pages.push(a.clone());
+            if let Some(d) = args.get(i + 1) {
+                pages.push(d.clone());
+            }
+            i += 2;
+            continue;
+        }
+        let pagey = !a.is_empty() && a.chars().all(|c| c.is_ascii_digit() || c == '-');
+        let after_kind = target.last().is_some_and(|t| {
+            matches!(
+                t.to_lowercase().trim_end_matches('.'),
+                "figure" | "fig" | "table" | "tab"
+            )
+        });
+        if pagey && !after_kind {
+            pages.push(a.clone());
+        } else {
+            target.push(a.clone());
+        }
+        i += 1;
+    }
+    let target = (!target.is_empty()).then(|| target.join(" "));
+    (pages, target)
+}
+
+/// `texdojo where [target]`: which page a line, range, label, figure or table of this
+/// session's work is on, in its latest build; alone, every figure and table.
+async fn where_command(
+    state: &SharedState,
+    s: &SessionRow,
+    live: &Arc<Live>,
+    args: &[String],
+) -> (String, i32) {
+    let target = args.join(" ");
+    let target = target.trim();
+    let r: Result<crate::locate::Answer> = async {
+        let w = session_work(state, s, live).await?;
+        crate::mcp::tools::lookup(state, &w, (!target.is_empty()).then_some(target)).await
+    }
+    .await;
+    match r {
+        Ok(a) => {
+            let failed = !target.is_empty() && a.page.is_none();
+            (format!("{}\n", a.text.trim_end()), i32::from(failed))
+        }
+        Err(e) => (format!("texdojo: {e:#}\n"), 1),
+    }
+}
+
 /// Where `texdojo view` writes its images, on the host and in the container.
 fn view_dir(state: &SharedState, s: &SessionRow) -> Result<std::path::PathBuf> {
     let d = session_dir(state, &s.document_id, &s.id)
@@ -1989,11 +2062,15 @@ async fn view_command(
     live: &Arc<Live>,
     args: &[String],
 ) -> (String, i32) {
-    let (pages, dpi) = match parse_pages(args) {
+    let (page_args, target) = split_view_args(args);
+    let (mut pages, dpi) = match parse_pages(&page_args) {
         Ok(p) => p,
         Err(e) => {
             return (
-                format!("texdojo: {e}\nusage: texdojo view [page|from-to ...] [--dpi 50-200]\n"),
+                format!(
+                    "texdojo: {e}\nusage: texdojo view [page|from-to ...] [--dpi 50-200]\n       \
+                     texdojo view main.tex:412 | <label> | figure 3 [--dpi 50-200]\n"
+                ),
                 2,
             )
         }
@@ -2027,6 +2104,17 @@ async fn view_command(
         )
         .await
         .context("that build's PDF is no longer kept; run `texdojo build`")?;
+        if let Some(t) = &target {
+            let a = crate::mcp::tools::lookup_in(state, &w, &b, Some(t)).await?;
+            match a.page {
+                Some(p) => {
+                    pages = vec![p];
+                    out.push_str(&a.text);
+                    out.push('\n');
+                }
+                None => anyhow::bail!("{}", a.text),
+            }
+        }
         let dir = view_dir(state, s)?;
         let short = docs::short(&b.commit_sha).to_string();
         out.push_str(&format!("from the build of {short} ({}):\n", b.started_at));
@@ -2167,6 +2255,20 @@ async fn board_view_command(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn view_targets() {
+        let v = |a: &[&str]| {
+            super::split_view_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(v(&["3", "5-6"]), (vec!["3".into(), "5-6".into()], None));
+        assert_eq!(v(&["main.tex:412"]), (vec![], Some("main.tex:412".into())));
+        assert_eq!(
+            v(&["figure", "3", "--dpi", "150"]),
+            (vec!["--dpi".into(), "150".into()], Some("figure 3".into()))
+        );
+        assert_eq!(v(&["fig:gain"]), (vec![], Some("fig:gain".into())));
+    }
+
     #[test]
     fn view_pages() {
         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();

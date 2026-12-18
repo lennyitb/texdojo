@@ -3,7 +3,8 @@
 //! The editor sends the words a reader sees (it knows LaTeX) and gets back the
 //! unknown ones; suggestions come from Aspell's "bad-spellers" mode, which is the
 //! best of the free checkers at finding the word you meant when you don't know how
-//! it is spelled. British spellings are errors too, labelled with the American form.
+//! it is spelled, taken turn about with its "ultra" mode, which is better at typos
+//! (teh: the) and some sounds (nolij: knowledge). British spellings are errors too, labelled with the American form.
 //! Words a document means (names, part numbers) live in its texdojo.toml under
 //! `[spell] words`; words someone means everywhere live in their own list in the
 //! data folder. Agents can't commit new misspellings ([`guard`]).
@@ -49,13 +50,13 @@ struct Aspell {
 }
 
 impl Aspell {
-    fn start(program: &str, lang: &str) -> Result<Aspell> {
+    fn start(program: &str, (lang, mode): (&str, &str)) -> Result<Aspell> {
         let mut child = Command::new(program)
             .args([
                 "-a",
                 &format!("--lang={lang}"),
                 "--encoding=utf-8",
-                "--sug-mode=bad-spellers",
+                &format!("--sug-mode={mode}"),
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -117,19 +118,24 @@ impl Drop for Aspell {
     }
 }
 
-/// The dictionaries: American, which decides, and British, which tells a British
-/// spelling from a misspelling.
-const LANGS: [&str; 2] = ["en_US", "en_GB"];
+/// The dictionaries: American, which decides, British, which tells a British
+/// spelling from a misspelling, and American again with suggestions for typos.
+const LANGS: [(&str, &str); 3] = [
+    ("en_US", "bad-spellers"),
+    ("en_GB", "bad-spellers"),
+    ("en_US", "ultra"),
+];
 const US: usize = 0;
 const GB: usize = 1;
+const TYPO: usize = 2;
 
 type Slot = (Option<Aspell>, Option<Instant>);
 
 /// The server's checker. Calls block: run them off the async threads.
 pub struct Speller {
     program: String,
-    process: [Mutex<Slot>; 2],
-    cache: [Mutex<HashMap<String, Verdict>>; 2],
+    process: [Mutex<Slot>; 3],
+    cache: [Mutex<HashMap<String, Verdict>>; 3],
     /// Sessions whose last MCP save was held back for misspellings: their /work has
     /// changes not on the branch, so it isn't brought up to main until they're fixed.
     pub held: Mutex<HashSet<String>>,
@@ -145,8 +151,8 @@ impl Speller {
     pub fn new(program: impl Into<String>) -> Speller {
         Speller {
             program: program.into(),
-            process: [Mutex::new((None, None)), Mutex::new((None, None))],
-            cache: [Mutex::new(HashMap::new()), Mutex::new(HashMap::new())],
+            process: std::array::from_fn(|_| Mutex::new((None, None))),
+            cache: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             held: Mutex::new(HashSet::new()),
         }
     }
@@ -168,11 +174,11 @@ impl Speller {
             }
             match Aspell::start(&self.program, LANGS[lang]) {
                 Ok(a) => {
-                    info!("spell checking with {} ({})", self.program, LANGS[lang]);
+                    info!("spell checking with {} ({})", self.program, LANGS[lang].0);
                     *p = (Some(a), None);
                 }
                 Err(e) => {
-                    warn!("spell checking ({}) is off: {e:#}", LANGS[lang]);
+                    warn!("spell checking ({}) is off: {e:#}", LANGS[lang].0);
                     *p = (None, Some(Instant::now()));
                     return None;
                 }
@@ -233,7 +239,13 @@ impl Speller {
     pub fn suggestions(&self, word: &str) -> Option<Vec<String>> {
         match self.verdict(word, &HashSet::new())? {
             Verdict::Ok => Some(Vec::new()),
-            Verdict::Bad(s) => Some(s),
+            Verdict::Bad(s) => {
+                let typos = match self.raw_in(TYPO, &word.replace('’', "'")) {
+                    Some(Verdict::Bad(t)) => t,
+                    _ => Vec::new(),
+                };
+                Some(take_turns(&typos, &s))
+            }
             Verdict::British(us) => {
                 let mut s = vec![us.clone()];
                 if let Some(Verdict::Bad(more)) = self.raw(&word.replace('’', "'")) {
@@ -244,6 +256,20 @@ impl Speller {
             }
         }
     }
+}
+
+/// Both lists, a word from each in turn (`a` first), each word once.
+fn take_turns(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in 0..a.len().max(b.len()) {
+        for w in [a.get(i), b.get(i)].into_iter().flatten() {
+            if !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+    }
+    out.truncate(MAX_SUGGESTIONS);
+    out
 }
 
 // ---------------------------------------------------------------- word lists
@@ -379,6 +405,10 @@ mod tests {
         let allowed: HashSet<String> = ["lennylab".to_string()].into();
         assert_eq!(s.verdict("lennylab", &allowed), Some(Verdict::Ok));
         assert_eq!(s.suggestions("centre").unwrap()[0], "center");
+        // typos from ultra mode, sounds from bad-spellers, taking turns
+        assert_eq!(s.suggestions("teh").unwrap()[0], "the");
+        assert_eq!(s.suggestions("seperate").unwrap()[0], "separate");
+        assert!(s.suggestions("nolij").unwrap()[..3].contains(&"knowledge".to_string()));
         assert!(matches!(s.verdict("sence", &none), Some(Verdict::Bad(_))));
     }
 

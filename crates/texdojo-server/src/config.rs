@@ -59,8 +59,8 @@ pub struct Config {
     pub session_idle: Duration,
     pub session_save_every: Duration,
     pub max_sessions: usize,
-    /// Room for a document's attached volumes, in MB (TEXDOJO_VOLUME_MB).
-    pub volume_mb: u64,
+    /// Memory for blocks read from attached folders, in MB (TEXDOJO_VOLUME_CACHE_MB).
+    pub volume_cache_mb: u64,
 
     /// Docker network package builds run on, and the allowlisting proxy on it.
     pub package_network: Option<String>,
@@ -314,7 +314,7 @@ impl Config {
                 num::<u64>("TEXDOJO_SESSION_SAVE_MINS", 10)?.max(1) * 60,
             ),
             max_sessions: num("TEXDOJO_MAX_SESSIONS", 4)?,
-            volume_mb: num("TEXDOJO_VOLUME_MB", 1024)?,
+            volume_cache_mb: num("TEXDOJO_VOLUME_CACHE_MB", 256)?,
             package_network: var("TEXDOJO_PACKAGE_NETWORK"),
             package_proxy: var("TEXDOJO_PACKAGE_PROXY"),
             ctan_repository: var("TEXDOJO_CTAN_REPOSITORY"),

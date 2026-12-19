@@ -22,7 +22,7 @@ Edit `.env`:
 | `TEXDOJO_CLASS_REPOS` | Git URLs of class repos baked into the image, e.g. `https://github.com/lennyitb/lennylab`. |
 | `TEXDOJO_BASE_IMAGE` | TeX Live image to build on. Pin a year tag to keep documents stable. |
 | `TEXDOJO_MAX_CONCURRENT`, `TEXDOJO_TIMEOUT_SECS`, `TEXDOJO_MEMORY_MB` | Compile limits. |
-| `TEXDOJO_VOLUME_MB` | Largest read-only folder the editor may attach to a document (1024). |
+| `TEXDOJO_VOLUME_CACHE_MB` | Memory for blocks read from folders the editor attaches (256). |
 | `TEXDOJO_PDF_KEEP` | PDFs kept per document besides tagged versions. Default 20. |
 | `TEXDOJO_SSH_PORT`, `TEXDOJO_SSH_HOST` | SSH gateway port on the host (2222) and the host name shown in connect lines. |
 | `TEXDOJO_SESSION_MEMORY_MB`, `TEXDOJO_SESSION_IDLE_MINS`, `TEXDOJO_MAX_SESSIONS` | Agent session limits. |
@@ -180,3 +180,4 @@ On first start, the new server turns each old environment into a document with t
 - Agent tokens are stored hashed. Agents can only open documents in their scope and can't change the main line except through a session merge.
 - Claude credentials are encrypted at rest with `TEXDOJO_SECRET_KEY` and never enter a container. Agent containers sit on an internal network whose only peer is the model gateway, which accepts only `/v1/messages` calls carrying a live run's placeholder token and refuses them once the run hits its limits.
 - The server runs as root inside its container so it can hand workspace files to the compile user.
+- The server container has `/dev/fuse` and `CAP_SYS_ADMIN` so it can mount the filesystem that serves attached folders (`/volumes`), and its data folder is bound with shared propagation so the host sees that mount. Its folders are read-only and each document's containers see only that document's volumes. Drop those three lines from `docker-compose.yml` to turn attaching folders off; the server then runs without them. The host's mount holding `TEXDOJO_HOME` must be shared (systemd makes `/` shared); if it isn't, `docker compose up` says so.

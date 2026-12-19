@@ -1,29 +1,37 @@
-//! Volumes: read-only folders from someone's computer, attached to a document.
+//! Volumes: folders on someone's computer, attached read-only to a document as a
+//! network drive.
 //!
-//! Each document has a `volumes` folder in its data directory, mounted read-only
-//! at `/volumes` in every session and build container of the document. Because
-//! the folder itself is what is mounted, a volume attached later shows up in
-//! containers that are already running. The editor uploads a folder as a
-//! gzipped tar (`PUT`, the whole folder; `PATCH`, changed files plus a
-//! `.texdojo-deleted` list), keeps it alive with heartbeats, and ejects it
-//! (`DELETE`). Volumes that miss heartbeats for three minutes are ejected by
-//! the server, so a crashed editor or an offline laptop doesn't leave them
-//! mounted. Volumes are never committed or backed up.
+//! Nothing is copied when a folder is attached. The editor holds a connection open
+//! (`GET .../volumes/{name}/serve`, ndjson) and the server sends it requests on it:
+//! what is at a path (`stat`), what a folder holds (`list`), and a range of a file's
+//! bytes (`read`). The editor answers each with a `POST .../answers/{rid}`. The
+//! server's FUSE filesystem (`volfs`) turns file operations under `/volumes` in a
+//! document's containers into those requests, so a folder of any size attaches at
+//! once and only what is read crosses the network. Blocks that were read are kept
+//! in memory (`TEXDOJO_VOLUME_CACHE_MB`) for as long as the file's size and
+//! modification time stay the same; what a path holds is trusted for a second.
+//!
+//! A volume stays attached while its connection is up. When the connection drops
+//! (a laptop sleeps, the network blips) requests fail until the editor reconnects;
+//! after three minutes without one the volume is ejected. Volumes are never
+//! committed or backed up.
 
-use std::collections::HashMap;
-use std::io::Read;
-use std::path::{Path as FsPath, PathBuf};
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{bail, Context, Result};
-use axum::body::Bytes;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use texdojo_api::{safe_rel_path, Volume};
+use serde::{Deserialize, Serialize};
+use texdojo_api::Volume;
 use texdojo_runner::Mount;
-use tracing::{info, warn};
+use tokio::sync::{mpsc, oneshot};
+use tracing::info;
 
 use crate::api::{ApiResult, AppError};
 use crate::auth::Caller;
@@ -32,70 +40,48 @@ use crate::{docs, SharedState};
 /// Where volumes appear inside containers.
 pub const TARGET: &str = "/volumes";
 
-/// Volumes that see no upload or heartbeat for this long are ejected.
+/// A volume whose editor has been gone this long is ejected.
 const STALE: Duration = Duration::from_secs(180);
 
-/// The list of deleted paths inside a `PATCH` upload.
-const DELETED: &str = ".texdojo-deleted";
+/// How long a request waits for the editor's answer.
+const WAIT: Duration = Duration::from_secs(30);
 
-fn root(state: &SharedState, doc: &str) -> PathBuf {
-    state.cfg.doc_dir(doc).join("volumes")
-}
+/// How long what a path holds is trusted before the editor is asked again.
+pub const FRESH: Duration = Duration::from_secs(1);
 
-/// The read-only `/volumes` mount for a document's containers.
-pub fn mount(state: &SharedState, doc: &str) -> Result<Mount> {
-    std::fs::create_dir_all(root(state, doc))?;
+/// Files are read and cached in blocks of this many bytes.
+pub const BLOCK: u64 = 1 << 20;
+
+/// Keepalive lines on the serve stream, well inside proxies' read timeouts.
+const KEEPALIVE: Duration = Duration::from_secs(20);
+
+/// The read-only `/volumes` mount for a document's containers: the document's folder
+/// in the volume filesystem, or an empty folder where that filesystem isn't mounted.
+pub fn mount(state: &SharedState, doc: &str) -> anyhow::Result<Mount> {
+    if state.volumes.mounted() {
+        return Ok(Mount::ro(
+            state.cfg.host_path(&format!("{}/{doc}", crate::volfs::DIR)),
+            TARGET,
+        ));
+    }
+    std::fs::create_dir_all(state.cfg.doc_dir(doc).join("volumes"))?;
     Ok(Mount::ro(state.cfg.host_doc_dir(doc, "volumes"), TARGET))
 }
 
 /// Volumes a failed build's log refers to that are not attached now, e.g. after an eject.
 pub fn missing_in_log(state: &SharedState, doc: &str, log: &str) -> Vec<String> {
-    let base = root(state, doc);
+    let attached = state.volumes.names(doc);
     let mut out: Vec<String> = Vec::new();
     for (i, _) in log.match_indices("/volumes/") {
         let name: String = log[i + "/volumes/".len()..]
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             .collect();
-        if valid_name(&name) && !base.join(&name).is_dir() && !out.contains(&name) {
+        if valid_name(&name) && !attached.contains(&name) && !out.contains(&name) {
             out.push(name);
         }
     }
     out
-}
-
-/// When each volume was last uploaded to or kept alive, by (document, name).
-#[derive(Default)]
-pub struct Seen(Mutex<HashMap<(String, String), Instant>>);
-
-impl Seen {
-    fn touch(&self, doc: &str, name: &str) {
-        self.0
-            .lock()
-            .unwrap()
-            .insert((doc.to_string(), name.to_string()), Instant::now());
-    }
-    fn touch_doc(&self, doc: &str, names: &[String]) {
-        let mut m = self.0.lock().unwrap();
-        for n in names {
-            m.insert((doc.to_string(), n.clone()), Instant::now());
-        }
-    }
-    fn forget(&self, doc: &str, name: &str) {
-        self.0
-            .lock()
-            .unwrap()
-            .remove(&(doc.to_string(), name.to_string()));
-    }
-    /// How long since it was seen; a volume never seen (say, after a restart) starts now.
-    fn idle(&self, doc: &str, name: &str) -> Duration {
-        self.0
-            .lock()
-            .unwrap()
-            .entry((doc.to_string(), name.to_string()))
-            .or_insert_with(Instant::now)
-            .elapsed()
-    }
 }
 
 pub fn valid_name(name: &str) -> bool {
@@ -107,114 +93,501 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_. ".contains(c))
 }
 
-/// Whether a path inside a volume is skipped (hidden files, `.git`, `node_modules`).
-fn skipped(rel: &str) -> bool {
-    rel.split('/')
-        .any(|c| c.starts_with('.') || c == "node_modules")
+/// Whether a name inside a volume is left out (hidden files, `node_modules`).
+pub fn skipped(name: &str) -> bool {
+    name.starts_with('.') || name == "node_modules"
 }
 
-fn names(dir: &FsPath) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut v: Vec<String> = rd
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| valid_name(n))
-        .collect();
-    v.sort();
-    v
+// ---------------------------------------------------------------- the hub
+
+/// What the editor says is at a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stat {
+    pub dir: bool,
+    pub size: u64,
+    /// Modification time, milliseconds since 1970.
+    pub mtime: u64,
 }
 
-/// (files, bytes) under a folder.
-fn size_of(dir: &FsPath) -> (u64, u64) {
-    let mut files = 0;
-    let mut bytes = 0;
-    for e in walkdir::WalkDir::new(dir)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
-        if e.file_type().is_file() {
-            files += 1;
-            bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+impl Stat {
+    pub fn modified(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_millis(self.mtime)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WireStat {
+    kind: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    mtime: f64,
+}
+
+impl WireStat {
+    fn stat(&self) -> Stat {
+        Stat {
+            dir: self.kind == "dir",
+            size: self.size,
+            mtime: self.mtime.max(0.0) as u64,
         }
     }
-    (files, bytes)
 }
 
-fn write_file(dest_root: &FsPath, rel: &str, data: &[u8]) -> Result<()> {
-    let dest = dest_root.join(rel);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut cur = dest_root.to_path_buf();
-            for c in parent.strip_prefix(dest_root)?.components() {
-                cur.push(c);
-                std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o755))?;
+#[derive(Debug, Clone, Deserialize)]
+struct WireEntry {
+    name: String,
+    #[serde(flatten)]
+    stat: WireStat,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireList {
+    entries: Vec<WireEntry>,
+}
+
+/// Why a request failed, as an errno.
+pub type Errno = i32;
+
+/// One editor connection serving a volume.
+struct Link {
+    /// Which connection this is; a reconnect replaces it.
+    conn: u64,
+    tx: Option<mpsc::UnboundedSender<Bytes>>,
+    /// When it last connected or dropped.
+    since: Instant,
+}
+
+type Pending = HashMap<u64, (String, String, oneshot::Sender<Result<Bytes, Errno>>)>;
+
+/// Cached blocks of files, oldest first out.
+#[derive(Default)]
+struct Blocks {
+    map: HashMap<BlockKey, Bytes>,
+    order: VecDeque<BlockKey>,
+    bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BlockKey {
+    doc: String,
+    vol: String,
+    path: String,
+    size: u64,
+    mtime: u64,
+    index: u64,
+}
+
+/// When a path was last asked about, and what was there.
+type Seen = (Instant, Option<Stat>);
+
+/// Every attached volume, and the requests waiting on editors.
+pub struct Hub {
+    links: Mutex<HashMap<(String, String), Link>>,
+    pending: Mutex<Pending>,
+    next: AtomicU64,
+    stats: Mutex<HashMap<(String, String, String), Seen>>,
+    blocks: Mutex<Blocks>,
+    cache_bytes: AtomicU64,
+    mounted: std::sync::atomic::AtomicBool,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Hub {
+            links: Default::default(),
+            pending: Default::default(),
+            next: AtomicU64::new(1),
+            stats: Default::default(),
+            blocks: Default::default(),
+            cache_bytes: AtomicU64::new(256 << 20),
+            mounted: Default::default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Ask<'a> {
+    id: u64,
+    op: &'a str,
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<u64>,
+}
+
+fn line(v: &impl Serialize) -> Bytes {
+    let mut b = serde_json::to_vec(v).unwrap_or_default();
+    b.push(b'\n');
+    Bytes::from(b)
+}
+
+impl Hub {
+    pub fn set_cache_mb(&self, mb: u64) {
+        self.cache_bytes.store(mb << 20, Ordering::Relaxed);
+    }
+
+    pub fn set_mounted(&self) {
+        self.mounted.store(true, Ordering::Relaxed);
+    }
+
+    pub fn mounted(&self) -> bool {
+        self.mounted.load(Ordering::Relaxed)
+    }
+
+    /// The document's attached volumes, sorted.
+    pub fn names(&self, doc: &str) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .links
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(d, _)| d == doc)
+            .map(|(_, n)| n.clone())
+            .collect();
+        v.sort();
+        v
+    }
+
+    pub fn attached(&self, doc: &str, name: &str) -> bool {
+        self.links
+            .lock()
+            .unwrap()
+            .contains_key(&(doc.to_string(), name.to_string()))
+    }
+
+    fn info(&self, doc: &str, name: &str) -> Option<Volume> {
+        let links = self.links.lock().unwrap();
+        let l = links.get(&(doc.to_string(), name.to_string()))?;
+        Some(Volume {
+            name: name.to_string(),
+            connected: l.tx.is_some(),
+            idle_secs: if l.tx.is_some() {
+                0
+            } else {
+                l.since.elapsed().as_secs()
+            },
+        })
+    }
+
+    /// A new connection for the volume; it replaces any earlier one.
+    fn connect(&self, doc: &str, name: &str) -> (u64, mpsc::UnboundedReceiver<Bytes>) {
+        let conn = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.links.lock().unwrap().insert(
+            (doc.to_string(), name.to_string()),
+            Link {
+                conn,
+                tx: Some(tx),
+                since: Instant::now(),
+            },
+        );
+        self.forget_cached(doc, name);
+        (conn, rx)
+    }
+
+    /// The connection `conn` went away; the volume waits for a reconnect.
+    fn dropped(&self, doc: &str, name: &str, conn: u64) {
+        let mut links = self.links.lock().unwrap();
+        if let Some(l) = links.get_mut(&(doc.to_string(), name.to_string())) {
+            if l.conn == conn {
+                l.tx = None;
+                l.since = Instant::now();
+                drop(links);
+                self.fail_pending(doc, name);
             }
         }
     }
-    let _ = std::fs::remove_file(&dest);
-    std::fs::write(&dest, data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))?;
-    }
-    Ok(())
-}
 
-/// Unpacks a gzipped tar into `dest` (which must exist). `budget` is how many
-/// bytes it may write in all. Returns the deleted paths a `PATCH` listed.
-fn unpack(body: &[u8], dest: &FsPath, budget: u64) -> Result<Vec<String>> {
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(body));
-    let mut written: u64 = 0;
-    let mut deleted = Vec::new();
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_string_lossy().into_owned();
-        let kind = entry.header().entry_type();
-        if kind.is_dir() {
-            continue;
+    /// Ends every editor's stream (the server is stopping); volumes wait for reconnects.
+    pub fn close_all(&self) {
+        let mut links = self.links.lock().unwrap();
+        for l in links.values_mut() {
+            l.tx = None;
+            l.since = Instant::now();
         }
-        if !kind.is_file() {
-            bail!("{path}: only regular files can be attached");
+        drop(links);
+        for (_, (_, _, tx)) in self.pending.lock().unwrap().drain() {
+            let _ = tx.send(Err(libc_errno::EIO));
         }
-        let Some(rel) = safe_rel_path(&path) else {
-            bail!("{path}: invalid path");
+    }
+
+    pub fn eject(&self, doc: &str, name: &str) -> bool {
+        let gone = self
+            .links
+            .lock()
+            .unwrap()
+            .remove(&(doc.to_string(), name.to_string()))
+            .is_some();
+        self.fail_pending(doc, name);
+        self.forget_cached(doc, name);
+        gone
+    }
+
+    fn fail_pending(&self, doc: &str, name: &str) {
+        let mut p = self.pending.lock().unwrap();
+        let ids: Vec<u64> = p
+            .iter()
+            .filter(|(_, (d, n, _))| d == doc && n == name)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some((_, _, tx)) = p.remove(&id) {
+                let _ = tx.send(Err(libc_errno::EIO));
+            }
+        }
+    }
+
+    fn forget_cached(&self, doc: &str, name: &str) {
+        self.stats
+            .lock()
+            .unwrap()
+            .retain(|(d, n, _), _| !(d == doc && n == name));
+        let mut b = self.blocks.lock().unwrap();
+        let keep: Vec<BlockKey> = b
+            .order
+            .iter()
+            .filter(|k| !(k.doc == doc && k.vol == name))
+            .cloned()
+            .collect();
+        let gone: Vec<BlockKey> = b
+            .order
+            .iter()
+            .filter(|k| k.doc == doc && k.vol == name)
+            .cloned()
+            .collect();
+        for k in gone {
+            if let Some(v) = b.map.remove(&k) {
+                b.bytes -= v.len() as u64;
+            }
+        }
+        b.order = keep.into();
+    }
+
+    /// Volumes whose editor has been gone too long.
+    fn stale(&self) -> Vec<(String, String)> {
+        self.links
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, l)| l.tx.is_none() && l.since.elapsed() > STALE)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
+    /// The editor's answer to `op` on `path`.
+    async fn ask(
+        &self,
+        doc: &str,
+        name: &str,
+        op: &str,
+        path: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<Bytes, Errno> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let links = self.links.lock().unwrap();
+            let Some(link) = links.get(&(doc.to_string(), name.to_string())) else {
+                return Err(libc_errno::ENOENT);
+            };
+            let Some(out) = &link.tx else {
+                return Err(libc_errno::EIO);
+            };
+            self.pending
+                .lock()
+                .unwrap()
+                .insert(id, (doc.to_string(), name.to_string(), tx));
+            let ask = Ask {
+                id,
+                op,
+                path,
+                offset: range.map(|r| r.0),
+                length: range.map(|r| r.1),
+            };
+            if out.send(line(&ask)).is_err() {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(libc_errno::EIO);
+            }
+        }
+        match tokio::time::timeout(WAIT, rx).await {
+            Ok(Ok(r)) => r,
+            _ => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(libc_errno::EIO)
+            }
+        }
+    }
+
+    /// An answer from the editor.
+    fn answer(&self, doc: &str, name: &str, id: u64, r: Result<Bytes, Errno>) -> bool {
+        let mut p = self.pending.lock().unwrap();
+        match p.get(&id) {
+            Some((d, n, _)) if d == doc && n == name => {}
+            _ => return false,
+        }
+        let (_, _, tx) = p.remove(&id).unwrap();
+        tx.send(r).is_ok()
+    }
+
+    fn remember(&self, doc: &str, name: &str, path: &str, s: Option<Stat>) {
+        self.stats.lock().unwrap().insert(
+            (doc.to_string(), name.to_string(), path.to_string()),
+            (Instant::now(), s),
+        );
+    }
+
+    /// What is at `path` in the volume (`""` is its top), or `ENOENT`.
+    pub async fn stat(&self, doc: &str, name: &str, path: &str) -> Result<Stat, Errno> {
+        let key = (doc.to_string(), name.to_string(), path.to_string());
+        if let Some((at, s)) = self.stats.lock().unwrap().get(&key) {
+            if at.elapsed() < FRESH {
+                return s.ok_or(libc_errno::ENOENT);
+            }
+        }
+        match self.ask(doc, name, "stat", path, None).await {
+            Ok(body) => {
+                let w: WireStat = serde_json::from_slice(&body).map_err(|_| libc_errno::EIO)?;
+                let s = w.stat();
+                self.remember(doc, name, path, Some(s));
+                Ok(s)
+            }
+            Err(e) => {
+                if e == libc_errno::ENOENT && self.attached(doc, name) {
+                    self.remember(doc, name, path, None);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// What the folder at `path` holds, hidden files and `node_modules` left out.
+    pub async fn list(
+        &self,
+        doc: &str,
+        name: &str,
+        path: &str,
+    ) -> Result<Vec<(String, Stat)>, Errno> {
+        let body = self.ask(doc, name, "list", path, None).await?;
+        let w: WireList = serde_json::from_slice(&body).map_err(|_| libc_errno::EIO)?;
+        let mut out = Vec::new();
+        for e in w.entries {
+            if e.name.is_empty() || e.name.contains('/') || skipped(&e.name) {
+                continue;
+            }
+            let s = e.stat.stat();
+            let p = if path.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{path}/{}", e.name)
+            };
+            self.remember(doc, name, &p, Some(s));
+            out.push((e.name, s));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// Up to `length` bytes of the file at `path` from `offset`, as of `stat`.
+    pub async fn read(
+        &self,
+        doc: &str,
+        name: &str,
+        path: &str,
+        stat: Stat,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, Errno> {
+        let end = (offset + length).min(stat.size);
+        let mut out = Vec::with_capacity(end.saturating_sub(offset) as usize);
+        let mut at = offset;
+        while at < end {
+            let index = at / BLOCK;
+            let block = self.block(doc, name, path, stat, index).await?;
+            let start = (at - index * BLOCK) as usize;
+            if start >= block.len() {
+                break; // the file is shorter than it said
+            }
+            let take = ((end - at) as usize).min(block.len() - start);
+            out.extend_from_slice(&block[start..start + take]);
+            at += take as u64;
+        }
+        Ok(out)
+    }
+
+    async fn block(
+        &self,
+        doc: &str,
+        name: &str,
+        path: &str,
+        stat: Stat,
+        index: u64,
+    ) -> Result<Bytes, Errno> {
+        let key = BlockKey {
+            doc: doc.to_string(),
+            vol: name.to_string(),
+            path: path.to_string(),
+            size: stat.size,
+            mtime: stat.mtime,
+            index,
         };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        if rel == DELETED {
-            deleted = serde_json::from_slice(&data).context("the deleted-files list")?;
-            continue;
+        if let Some(b) = self.blocks.lock().unwrap().map.get(&key) {
+            return Ok(b.clone());
         }
-        if skipped(&rel) {
-            continue;
+        let from = index * BLOCK;
+        let len = BLOCK.min(stat.size.saturating_sub(from));
+        let data = self.ask(doc, name, "read", path, Some((from, len))).await?;
+        let cap = self.cache_bytes.load(Ordering::Relaxed);
+        let mut b = self.blocks.lock().unwrap();
+        if !b.map.contains_key(&key) && (data.len() as u64) <= cap {
+            b.bytes += data.len() as u64;
+            b.map.insert(key.clone(), data.clone());
+            b.order.push_back(key);
+            while b.bytes > cap {
+                let Some(old) = b.order.pop_front() else {
+                    break;
+                };
+                if let Some(v) = b.map.remove(&old) {
+                    b.bytes -= v.len() as u64;
+                }
+            }
         }
-        written += data.len() as u64;
-        if written > budget {
-            bail!("the document's volumes would pass the size limit (TEXDOJO_VOLUME_MB)");
-        }
-        write_file(dest, &rel, &data)?;
+        Ok(data)
     }
-    Ok(deleted)
 }
 
-fn info_of(state: &SharedState, doc: &str, name: &str) -> Volume {
-    let (files, bytes) = size_of(&root(state, doc).join(name));
-    Volume {
-        name: name.to_string(),
-        files,
-        bytes,
-        idle_secs: state.volumes.idle(doc, name).as_secs(),
+/// The errno values the volume filesystem answers with.
+pub mod libc_errno {
+    pub const ENOENT: i32 = 2;
+    pub const EIO: i32 = 5;
+    pub const EACCES: i32 = 13;
+    pub const ENOTDIR: i32 = 20;
+    pub const EISDIR: i32 = 21;
+
+    pub fn parse(s: &str) -> i32 {
+        match s {
+            "ENOENT" => ENOENT,
+            "EACCES" | "EPERM" => EACCES,
+            "ENOTDIR" => ENOTDIR,
+            "EISDIR" => EISDIR,
+            _ => EIO,
+        }
     }
 }
+
+/// Ejects volumes whose editor stayed away. Runs every 30 seconds.
+pub async fn sweeper(state: SharedState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        for (doc, name) in state.volumes.stale() {
+            info!(doc = %doc, volume = %name, "ejecting a volume whose editor went away");
+            state.volumes.eject(&doc, &name);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- routes
 
 fn check_name(name: &str) -> ApiResult<()> {
     if valid_name(name) {
@@ -227,134 +600,127 @@ fn check_name(name: &str) -> ApiResult<()> {
     }
 }
 
-/// Attaches (or replaces) a volume from a gzipped tar of the whole folder.
-fn replace(state: &SharedState, doc: &str, name: &str, body: &[u8]) -> Result<()> {
-    let root = root(state, doc);
-    std::fs::create_dir_all(&root)?;
-    let others: u64 = names(&root)
-        .iter()
-        .filter(|n| n.as_str() != name)
-        .map(|n| size_of(&root.join(n)).1)
-        .sum();
-    let budget = (state.cfg.volume_mb * 1024 * 1024).saturating_sub(others);
-    let tmp = root.join(format!(".incoming-{name}"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp)?;
-    if let Err(e) = unpack(body, &tmp, budget) {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(e);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-    }
-    let dest = root.join(name);
-    let old = root.join(format!(".old-{name}"));
-    let _ = std::fs::remove_dir_all(&old);
-    if dest.exists() {
-        std::fs::rename(&dest, &old)?;
-    }
-    std::fs::rename(&tmp, &dest)?;
-    let _ = std::fs::remove_dir_all(&old);
-    Ok(())
-}
-
-/// Applies changed files and deletions to an attached volume.
-fn patch(state: &SharedState, doc: &str, name: &str, body: &[u8]) -> Result<()> {
-    let root = root(state, doc);
-    let dest = root.join(name);
-    if !dest.is_dir() {
-        bail!("no volume {name} is attached; PUT the whole folder first");
-    }
-    let total: u64 = names(&root).iter().map(|n| size_of(&root.join(n)).1).sum();
-    let budget = (state.cfg.volume_mb * 1024 * 1024).saturating_sub(total);
-    for path in unpack(body, &dest, budget)? {
-        let Some(rel) = safe_rel_path(&path) else {
-            continue;
-        };
-        match std::fs::remove_file(dest.join(&rel)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Ejects volumes that missed their heartbeats. Runs every 30 seconds.
-pub async fn sweeper(state: SharedState) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        let docs_dir = state.cfg.data_dir.join("documents");
-        let Ok(rd) = std::fs::read_dir(&docs_dir) else {
-            continue;
-        };
-        for d in rd.flatten() {
-            let doc = d.file_name().to_string_lossy().into_owned();
-            let root = d.path().join("volumes");
-            for name in names(&root) {
-                if state.volumes.idle(&doc, &name) > STALE {
-                    info!(doc = %doc, volume = %name, "ejecting a volume that missed its heartbeats");
-                    if let Err(e) = std::fs::remove_dir_all(root.join(&name)) {
-                        warn!(doc = %doc, volume = %name, "ejecting: {e}");
-                    }
-                    state.volumes.forget(&doc, &name);
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- routes
-
 pub async fn list(
     State(state): State<SharedState>,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<Volume>>> {
     let doc = docs::load(&state, &c, &id).await?;
-    let out = names(&root(&state, &doc.id))
+    let out = state
+        .volumes
+        .names(&doc.id)
         .iter()
-        .map(|n| info_of(&state, &doc.id, n))
+        .filter_map(|n| state.volumes.info(&doc.id, n))
         .collect();
     Ok(Json(out))
 }
 
-pub async fn put(
-    State(state): State<SharedState>,
-    Extension(c): Extension<Caller>,
-    Path((id, name)): Path<(String, String)>,
-    body: Bytes,
-) -> ApiResult<Json<Volume>> {
-    c.require_owner()?;
-    check_name(&name)?;
-    let doc = docs::load(&state, &c, &id).await?;
-    let (st, d, n) = (state.clone(), doc.id.clone(), name.clone());
-    tokio::task::spawn_blocking(move || replace(&st, &d, &n, &body))
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    state.volumes.touch(&doc.id, &name);
-    info!(doc = %doc.slug, volume = %name, "volume attached");
-    Ok(Json(info_of(&state, &doc.id, &name)))
+/// Ends the stream's connection when the editor hangs up.
+struct Guard {
+    state: SharedState,
+    doc: String,
+    name: String,
+    conn: u64,
 }
 
-pub async fn patch_files(
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.state.volumes.dropped(&self.doc, &self.name, self.conn);
+    }
+}
+
+/// `GET /documents/{id}/volumes/{name}/serve`: attaches the volume (or reconnects to
+/// it) for as long as the editor keeps this stream open, and carries the server's
+/// requests to it as ndjson.
+pub async fn serve(
     State(state): State<SharedState>,
     Extension(c): Extension<Caller>,
     Path((id, name)): Path<(String, String)>,
-    body: Bytes,
-) -> ApiResult<Json<Volume>> {
+) -> ApiResult<Response> {
     c.require_owner()?;
     check_name(&name)?;
+    if !state.volumes.mounted() {
+        return Err(AppError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this server can't attach folders: its volume filesystem isn't mounted (it needs /dev/fuse; see docs/self-hosting.md)",
+        ));
+    }
     let doc = docs::load(&state, &c, &id).await?;
-    let (st, d, n) = (state.clone(), doc.id.clone(), name.clone());
-    tokio::task::spawn_blocking(move || patch(&st, &d, &n, &body))
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(|e| AppError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    state.volumes.touch(&doc.id, &name);
-    Ok(Json(info_of(&state, &doc.id, &name)))
+    let fresh = !state.volumes.attached(&doc.id, &name);
+    let (conn, rx) = state.volumes.connect(&doc.id, &name);
+    if fresh {
+        info!(doc = %doc.slug, volume = %name, "volume attached");
+    }
+    let hello = line(&serde_json::json!({ "op": "hello", "volume": name }));
+    let guard = Guard {
+        state: state.clone(),
+        doc: doc.id.clone(),
+        name: name.clone(),
+        conn,
+    };
+    let stream = futures_util::stream::unfold(
+        (rx, Some(hello), guard),
+        |(mut rx, first, guard)| async move {
+            if let Some(h) = first {
+                return Some((Ok::<_, Infallible>(h), (rx, None, guard)));
+            }
+            match tokio::time::timeout(KEEPALIVE, rx.recv()).await {
+                Ok(Some(b)) => Some((Ok(b), (rx, None, guard))),
+                Ok(None) => None, // ejected or replaced
+                Err(_) => Some((
+                    Ok(Bytes::from_static(b"{\"op\":\"ping\"}\n")),
+                    (rx, None, guard),
+                )),
+            }
+        },
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    Ok((headers, Body::from_stream(stream)).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct AnswerQuery {
+    /// Set when the editor could not do it: ENOENT, EACCES, ENOTDIR, EISDIR or EIO.
+    error: Option<String>,
+}
+
+/// `POST /documents/{id}/volumes/{name}/answers/{rid}`: the editor's answer to a
+/// request: JSON for `stat` and `list`, the bytes for `read`, or `?error=ENOENT`.
+pub async fn answer(
+    State(state): State<SharedState>,
+    Extension(c): Extension<Caller>,
+    Path((id, name, rid)): Path<(String, String, u64)>,
+    Query(q): Query<AnswerQuery>,
+    body: Bytes,
+) -> ApiResult<StatusCode> {
+    c.require_owner()?;
+    let doc = docs::load(&state, &c, &id).await?;
+    let r = match q.error {
+        Some(e) => Err(libc_errno::parse(&e)),
+        None => Ok(body),
+    };
+    if state.volumes.answer(&doc.id, &name, rid, r) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(AppError::new(
+            StatusCode::GONE,
+            "nothing is waiting for that answer any more",
+        ))
+    }
+}
+
+/// The upload-the-whole-folder API that came before; editors that still use it are told to update.
+pub async fn upload_gone() -> AppError {
+    AppError::new(
+        StatusCode::GONE,
+        "folders now attach on demand: update TeX dojo editor",
+    )
 }
 
 pub async fn eject(
@@ -365,95 +731,88 @@ pub async fn eject(
     c.require_owner()?;
     check_name(&name)?;
     let doc = docs::load(&state, &c, &id).await?;
-    let dir = root(&state, &doc.id).join(&name);
-    if !dir.is_dir() {
+    if !state.volumes.eject(&doc.id, &name) {
         return Err(AppError::new(StatusCode::NOT_FOUND, "no such volume"));
     }
-    tokio::task::spawn_blocking(move || std::fs::remove_dir_all(dir))
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(anyhow::Error::from)?;
-    state.volumes.forget(&doc.id, &name);
     info!(doc = %doc.slug, volume = %name, "volume ejected");
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Keeps every volume of the document attached for another three minutes.
-pub async fn heartbeat(
-    State(state): State<SharedState>,
-    Extension(c): Extension<Caller>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<Vec<Volume>>> {
-    c.require_owner()?;
-    let doc = docs::load(&state, &c, &id).await?;
-    let all = names(&root(&state, &doc.id));
-    state.volumes.touch_doc(&doc.id, &all);
-    Ok(Json(
-        all.iter().map(|n| info_of(&state, &doc.id, n)).collect(),
-    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    fn tgz(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut b = tar::Builder::new(Vec::new());
-        for (p, d) in files {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(d.len() as u64);
-            h.set_mode(0o600);
-            h.set_entry_type(tar::EntryType::Regular);
-            h.set_cksum();
-            b.append_data(&mut h, p, *d).unwrap();
-        }
-        let tar = b.into_inner().unwrap();
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gz.write_all(&tar).unwrap();
-        gz.finish().unwrap()
-    }
+    use std::sync::Arc;
 
     #[test]
     fn names_and_skips() {
         assert!(valid_name("lab data") && valid_name("figs-2026"));
         assert!(!valid_name(".git") && !valid_name("a/b") && !valid_name(""));
-        assert!(skipped(".git/config") && skipped("x/node_modules/y") && skipped("a/.DS_Store"));
-        assert!(!skipped("plots/fig1.pdf"));
+        assert!(skipped(".git") && skipped("node_modules") && skipped(".DS_Store"));
+        assert!(!skipped("fig1.pdf"));
+    }
+
+    /// Plays the editor: answers every request from a small in-memory folder.
+    fn editor(hub: Arc<Hub>, mut rx: mpsc::UnboundedReceiver<Bytes>, reads: Arc<AtomicU64>) {
+        tokio::spawn(async move {
+            let file = vec![7u8; (BLOCK + 10) as usize];
+            while let Some(l) = rx.recv().await {
+                let v: serde_json::Value = serde_json::from_slice(&l).unwrap();
+                let Some(id) = v["id"].as_u64() else { continue };
+                let path = v["path"].as_str().unwrap();
+                let r = match (v["op"].as_str().unwrap(), path) {
+                    ("stat", "") | ("stat", "sub") => Ok(r#"{"kind":"dir","mtime":5}"#.into()),
+                    ("stat", "sub/big.bin") => {
+                        Ok(format!(r#"{{"kind":"file","size":{},"mtime":5}}"#, file.len()))
+                    }
+                    ("list", "") => Ok(r#"{"entries":[{"name":"sub","kind":"dir","mtime":5},{"name":".git","kind":"dir"}]}"#.into()),
+                    ("read", "sub/big.bin") => {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        let o = v["offset"].as_u64().unwrap() as usize;
+                        let n = v["length"].as_u64().unwrap() as usize;
+                        hub.answer("d", "v", id, Ok(Bytes::copy_from_slice(&file[o..o + n])));
+                        continue;
+                    }
+                    _ => Err(libc_errno::ENOENT),
+                };
+                hub.answer("d", "v", id, r.map(|s: String| Bytes::from(s)));
+            }
+        });
     }
 
     #[tokio::test]
-    async fn attach_patch_and_limit() {
-        let (state, _dir) = crate::test_state(|c| c.volume_mb = 1).await;
-        let doc = "doc1";
-        replace(
-            &state,
-            doc,
-            "data",
-            &tgz(&[
-                ("a.csv", b"1,2\n"),
-                ("sub/b.txt", b"b"),
-                (".git/HEAD", b"x"),
-            ]),
-        )
-        .unwrap();
-        let root = root(&state, doc).join("data");
-        assert_eq!(std::fs::read(root.join("a.csv")).unwrap(), b"1,2\n");
-        assert!(!root.join(".git").exists());
-        patch(
-            &state,
-            doc,
-            "data",
-            &tgz(&[("c.txt", b"c"), (DELETED, br#"["sub/b.txt"]"#)]),
-        )
-        .unwrap();
-        assert!(root.join("c.txt").exists() && !root.join("sub/b.txt").exists());
-        let log = "! LaTeX Error: File `/volumes/gone/x.csv' not found.\n(/volumes/data/a.csv)";
-        assert_eq!(missing_in_log(&state, doc, log), vec!["gone".to_string()]);
-        assert_eq!(size_of(&root), (2, 5));
-        let big = vec![0u8; 2 * 1024 * 1024];
-        assert!(replace(&state, doc, "big", &tgz(&[("x", &big)])).is_err());
-        assert!(!root.parent().unwrap().join("big").exists());
-        assert_eq!(names(root.parent().unwrap()), vec!["data".to_string()]);
+    async fn asks_the_editor_and_caches() {
+        let hub = Arc::new(Hub::default());
+        assert_eq!(hub.stat("d", "v", "").await, Err(libc_errno::ENOENT));
+        let (conn, rx) = hub.connect("d", "v");
+        let reads = Arc::new(AtomicU64::new(0));
+        editor(hub.clone(), rx, reads.clone());
+        assert!(hub.stat("d", "v", "").await.unwrap().dir);
+        let l = hub.list("d", "v", "").await.unwrap();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].0, "sub");
+        assert_eq!(hub.stat("d", "v", "nope").await, Err(libc_errno::ENOENT));
+        let s = hub.stat("d", "v", "sub/big.bin").await.unwrap();
+        let tail = hub
+            .read("d", "v", "sub/big.bin", s, BLOCK - 2, 100)
+            .await
+            .unwrap();
+        assert_eq!(tail.len(), 12);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        hub.read("d", "v", "sub/big.bin", s, 0, 4).await.unwrap();
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            2,
+            "blocks come from the cache"
+        );
+        assert_eq!(hub.names("d"), vec!["v".to_string()]);
+        hub.dropped("d", "v", conn);
+        assert_eq!(
+            hub.read("d", "v", "sub/big.bin", Stat { mtime: 6, ..s }, 0, 4)
+                .await,
+            Err(libc_errno::EIO)
+        );
+        assert!(!hub.info("d", "v").unwrap().connected);
+        assert!(hub.eject("d", "v"));
+        assert!(hub.names("d").is_empty());
     }
 }

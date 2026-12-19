@@ -166,14 +166,15 @@ pub fn router(state: SharedState) -> Router {
         .route("/agent/runs", get(agent::routes::list_runs))
         .route("/documents/{id}/volumes", get(volumes::list))
         .route(
-            "/documents/{id}/volumes/heartbeat",
-            post(volumes::heartbeat),
-        )
-        .route(
             "/documents/{id}/volumes/{name}",
-            axum::routing::put(volumes::put)
-                .patch(volumes::patch_files)
+            axum::routing::put(volumes::upload_gone)
+                .patch(volumes::upload_gone)
                 .delete(volumes::eject),
+        )
+        .route("/documents/{id}/volumes/{name}/serve", get(volumes::serve))
+        .route(
+            "/documents/{id}/volumes/{name}/answers/{rid}",
+            post(volumes::answer),
         )
         .route("/agent/usage", get(agent::routes::usage))
         .route("/agent/runs/{rid}", get(agent::routes::get_run))

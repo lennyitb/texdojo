@@ -22,7 +22,7 @@ services:
       TEXDOJO_MAX_CONCURRENT: ${TEXDOJO_MAX_CONCURRENT:-2}
       TEXDOJO_TIMEOUT_SECS: ${TEXDOJO_TIMEOUT_SECS:-300}
       TEXDOJO_MEMORY_MB: ${TEXDOJO_MEMORY_MB:-2048}
-      TEXDOJO_VOLUME_MB: ${TEXDOJO_VOLUME_MB:-1024}
+      TEXDOJO_VOLUME_CACHE_MB: ${TEXDOJO_VOLUME_CACHE_MB:-256}
       TEXDOJO_PDF_KEEP: ${TEXDOJO_PDF_KEEP:-20}
       # SSH gateway for agents: `ssh -p 2222 <document>@<host>`.
       TEXDOJO_SSH_HOST: ${TEXDOJO_SSH_HOST:-}
@@ -74,8 +74,22 @@ services:
       TEXDOJO_AGENT_TRANSCRIPT_DAYS: ${TEXDOJO_AGENT_TRANSCRIPT_DAYS:-90}
     # Other restic backends (B2_, AZURE_, GOOGLE_, OS_, ST_, RCLONE_ variables)
     # can be added here or through an env_file.
+    # Folders the editor attaches are a FUSE filesystem the server mounts in its data
+    # folder; shared propagation lets the Docker host (which binds it into compile and
+    # session containers as /volumes) see the mount. Mounting needs /dev/fuse and
+    # CAP_SYS_ADMIN. Without them the server still runs, with attaching folders off.
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
     volumes:
-      - ${TEXDOJO_HOME:-/srv/texdojo}:${TEXDOJO_HOME:-/srv/texdojo}
+      - type: bind
+        source: ${TEXDOJO_HOME:-/srv/texdojo}
+        target: ${TEXDOJO_HOME:-/srv/texdojo}
+        bind:
+          propagation: rshared
     ports:
       - ${TEXDOJO_PORT:-127.0.0.1:8080}:8080
       # SSH speaks for itself (no nginx in front), so it listens publicly.

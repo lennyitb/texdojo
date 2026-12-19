@@ -931,9 +931,9 @@ fn yes() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Volume {
     pub name: String,
-    pub files: u64,
-    pub bytes: u64,
-    /// Seconds since the last upload or heartbeat.
+    /// Whether the editor serving it is connected now.
+    pub connected: bool,
+    /// Seconds since its editor went away (0 while connected).
     pub idle_secs: u64,
 }
 

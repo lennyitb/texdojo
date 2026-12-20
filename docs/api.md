@@ -177,15 +177,14 @@ Agent containers don't call these. They reach only the model gateway (port 8790 
 
 ## Volumes
 
-A volume is a local folder the editor attaches read-only to a document. Every session and build container of the document sees it at `/volumes/<name>`. Volumes are never committed, and one with no upload or heartbeat for 3 minutes is ejected. A failed build whose log names an ejected volume says so.
+A volume is a local folder the editor attaches read-only to a document, as a network drive. Every session and build container of the document sees it at `/volumes/<name>`. Nothing is copied when it attaches: the server's FUSE filesystem asks the editor for what is opened there, over a stream the editor keeps open, and caches the blocks it read (`TEXDOJO_VOLUME_CACHE_MB`) for as long as the file's size and modification time stay the same. Hidden files and `node_modules` are left out. Volumes are never committed. One whose editor has been disconnected for 3 minutes is ejected; until then reads fail and the editor reconnects. A failed build whose log names an ejected volume says so.
 
 | Method | Path | Does |
 |---|---|---|
-| GET | `/documents/{id}/volumes` | `[{"name", "files", "bytes", "idle_secs"}]` |
-| PUT | `/documents/{id}/volumes/{name}` | **owner.** Attach or replace: body is a gzipped tarball of the folder (`TEXDOJO_VOLUME_MB` cap, hidden files and `node_modules` skipped) |
-| PATCH | `/documents/{id}/volumes/{name}` | **owner.** Changed files as a gzipped tarball; a `.texdojo-deleted` JSON list in it removes paths |
+| GET | `/documents/{id}/volumes` | `[{"name", "connected", "idle_secs"}]` |
+| GET | `/documents/{id}/volumes/{name}/serve` | **owner.** Attach (or reconnect) for as long as this ndjson stream stays open. Lines: `{"op":"hello"}` first, `{"op":"ping"}` every 20 s, and requests `{"id","op":"stat"\|"list"\|"read","path"[,"offset","length"]}` with `path` relative to the folder (`""` is its top). `503` when the server can't mount FUSE |
+| POST | `/documents/{id}/volumes/{name}/answers/{rid}` | **owner.** Answer request `rid`: for `stat` `{"kind":"file"\|"dir","size","mtime"}` (mtime in ms), for `list` `{"entries":[{"name","kind","size","mtime"}]}`, for `read` the bytes; or `?error=ENOENT` (`EACCES`, `ENOTDIR`, `EISDIR`, `EIO`) |
 | DELETE | `/documents/{id}/volumes/{name}` | **owner.** Eject |
-| POST | `/documents/{id}/volumes/heartbeat` | **owner.** Keep all of the document's volumes attached |
 
 ## MCP
 

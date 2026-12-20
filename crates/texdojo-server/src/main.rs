@@ -26,6 +26,7 @@ mod spell;
 mod ssh;
 mod style;
 mod unwrap;
+mod volfs;
 mod volumes;
 mod workspace;
 
@@ -66,8 +67,8 @@ pub struct AppState {
     pub agent_http: reqwest::Client,
     /// Agent runs in progress.
     pub agent_runs: agent::runs::Runs,
-    /// When each attached volume was last kept alive.
-    pub volumes: volumes::Seen,
+    /// Attached volumes and the requests waiting on their editors.
+    pub volumes: Arc<volumes::Hub>,
     /// Wrong owner tokens on the MCP consent page.
     pub mcp_throttle: mcp::oauth::Throttle,
     /// Every document's change feed (main moved, build ended).
@@ -189,7 +190,7 @@ async fn main() -> Result<()> {
         agent_grants: agent::Grants::default(),
         agent_http,
         agent_runs: agent::runs::Runs::default(),
-        volumes: volumes::Seen::default(),
+        volumes: Default::default(),
         mcp_throttle: Default::default(),
         doc_events: events::bus(),
         snippet_spares: Default::default(),
@@ -228,6 +229,10 @@ async fn main() -> Result<()> {
         }
     }
 
+    state.volumes.set_cache_mb(state.cfg.volume_cache_mb);
+    if let Err(e) = volfs::start(&state) {
+        warn!("attached folders are off: {e:#}");
+    }
     sessions::recover(&state).await;
     agent::runs::recover(&state).await;
     if state.cfg.agent.gateway_listen.is_some() {
@@ -269,6 +274,7 @@ async fn main() -> Result<()> {
     }
 
     let app = api::router(state.clone());
+    let shutdown_state = state.clone();
     let listener = tokio::net::TcpListener::bind(&state.cfg.listen)
         .await
         .with_context(|| format!("binding {}", state.cfg.listen))?;
@@ -282,7 +288,7 @@ async fn main() -> Result<()> {
         }
     );
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let ctrl_c = tokio::signal::ctrl_c();
             #[cfg(unix)]
             {
@@ -293,6 +299,8 @@ async fn main() -> Result<()> {
             }
             #[cfg(not(unix))]
             let _ = ctrl_c.await;
+            // editors' volume streams would hold the shutdown open; they reconnect to the next run
+            shutdown_state.volumes.close_all();
         })
         .await?;
     // Session containers keep running across restarts; their work is saved by the timer.
@@ -336,7 +344,7 @@ pub async fn test_state(tweak: impl FnOnce(&mut Config)) -> (SharedState, tempfi
         agent_grants: agent::Grants::default(),
         agent_http,
         agent_runs: agent::runs::Runs::default(),
-        volumes: volumes::Seen::default(),
+        volumes: Default::default(),
         mcp_throttle: Default::default(),
         doc_events: events::bus(),
         snippet_spares: Default::default(),

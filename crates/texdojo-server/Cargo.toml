@@ -45,5 +45,9 @@ rand = { version = "0.10", features = ["thread_rng"] }
 base64 = "0.22"
 lopdf = { version = "0.48.0", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+fuser = "0.22"
+libc = "0.2"
+
 [dev-dependencies]
 tempfile.workspace = true
